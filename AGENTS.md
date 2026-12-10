@@ -58,7 +58,7 @@ Arquivo: `src/workflows/night_run.rs`. ID do workflow: o `run-id` (um ID repetid
    - Sem `--stack`, todos partem da branch base.
    - Com `--stack`, cada um parte da branch do anterior. Um ticket já em revisão vira a base do próximo. O primeiro que não chega à revisão para a sequência, e os seguintes vão para "aguardando" com o motivo.
    - Os *cooldowns* dos agentes passam de um ticket para o seguinte. Um perfil que esgotou o limite no ticket 2 não é tentado de novo no ticket 3 antes da hora.
-4. **Escreve o relatório** pela activity `report.write`, em Markdown e JSON.
+4. **Escreve o relatório** pela activity `report.write`, em Markdown e JSON. O Markdown é montado só a partir do `RunReport` (`reports::render`, código puro): achados completos de cada ticket, histórico de etapas dos bloqueados e uso por perfil somado dos `steps`. Um dado que não está no `RunReport` não entra no relatório.
 
 ### `TicketWorkflow`, um ticket
 
