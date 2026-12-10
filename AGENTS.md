@@ -1,48 +1,228 @@
-# Laravel for Rust Application
+# AI Software Factory
 
-This is a full-stack Laravel for Rust application with an Inertia + React + TypeScript + Tailwind frontend.
+Orquestrador que pega tickets de um tracker (ClickUp), desenvolve cada um com agentes de IA (Claude Code e Codex, em modo headless), valida com quality gates, faz uma revisão com outro agente e publica uma PR com commit assinado. A orquestração durável roda no Temporal, por um worker escrito com o SDK Rust. A base da aplicação e dos comandos de console é o Laravel for Rust.
 
-## Project Layout
+O `README.md` é voltado a quem vai usar a fábrica: a ideia, como configurar e como executar. Este arquivo é voltado a quem vai mexer no código: como as peças se encaixam e quais regras não podem ser quebradas.
 
-- `src/app.rs` — Application configuration (`Application::configure()`), migrations, auth, routing, and middleware.
-- `src/routes/` — Route definitions (`web.rs`, `api.rs`, `channels.rs`).
-- `src/http/handlers/` — Request handlers organized by resource.
-- `src/http/middleware/` — Application middleware (including `HandleInertiaRequests`).
-- `src/models/` — Database models and factories.
-- `src/config/` — Application configuration structs.
-- `src/console/` — Console commands.
-- `src/events/` & `src/listeners/` — Application events and listeners.
-- `database/migrations/` — SQL migrations.
-- `resources/js/pages/` — Inertia React page components.
-- `tests/` — Feature and direct component tests (`#[laravel::test]`).
+## A ideia
 
-## Commands
+Os agentes de código já implementam bem uma tarefa bem descrita. O que falta é o que fica em volta: escolher a ordem, verificar o resultado, revisar, sobreviver a falhas e limites de uso, isolar o agente e deixar rastro. A fábrica trata isso como uma linha de produção com estações fixas:
 
-- Run tests: `cargo test` (filter by name, e.g. `cargo test posts`)
-- Run app commands: `laravel <command>` (e.g. `laravel route:list`, `laravel list`, `laravel migrate`), or `cargo run -- <command>` if the `laravel` CLI is not installed
-- Lint Rust: `cargo clippy --all-targets`
-- Format Rust: `cargo fmt`
-- Typecheck frontend: `npm run types:check`
-- Lint/format frontend: `npm run check` / `npm run check:fix`
-- Build frontend assets: `npm run build` (or `npm run build:ssr` for SSR)
+```
+backlog ─► planejamento ─► implementação ─► quality gates ─► revisão ─► PR assinada ─► revisão humana
+                               ▲                  │              │
+                               └──── correção ◄───┴──────────────┘
+```
 
-## Conventions
+Três decisões de desenho atravessam o código:
 
-- Check the installed framework docs first. Never guess Laravel for Rust APIs from Laravel PHP or other Rust frameworks—use the `writing-laravel-rust-apps` skill to locate and read the exact Markdown docs for the installed `laravel-rust` version.
-- Check sibling files before adding new code and match the application's existing patterns. Be disciplined about creating new folders—organize cleanly by domain, keep a model's factory and policy in the same file as the model, and group small sets of events or listeners together rather than splitting every type into its own file.
-- Keep handlers lean and resource-oriented, using standard CRUD actions (`index`, `show`, `create`, `store`, `edit`, `update`, `destroy`). When an operation doesn't fit those verbs, create a focused sub-resource handler module rather than adding custom verb functions to an existing resource.
-- Write expressive, direct, idiomatic Rust. Favor clear domain names, short cohesive functions, and shallow structure over layers of indirection (no speculative repositories or abstract wrappers). Use comments sparingly—only for a non-obvious *why*, never to narrate what the code does.
-- Keep tests straightforward and focused on app behavior. Write HTTP feature tests (`app.get`, `app.post`, etc.) with subsystem fakes (`queue::fake`, `mail::fake`, etc.), and test jobs, listeners, and scheduled logic directly in their own test files. Verify changes with real tests rather than throwaway scripts, and do not test framework behavior itself.
+1. **O orquestrador não escreve código.** Ele decide, isola, verifica e registra. Quem escreve código são os agentes, e quem aprova o merge é uma pessoa.
+2. **A lógica fica separada do mundo externo.** O fluxo (o que vem depois de quê, quantas correções cabem, quem assume quando um agente cansa) é código determinístico no workflow. Tudo o que toca o mundo externo (ClickUp, git, CLIs, GitHub, disco) fica atrás de uma porta e roda como activity.
+3. **Tudo tem uma versão simulada.** Cada porta tem uma implementação real e uma em `Simulation`. Dá para rodar a fábrica inteira, e todos os testes de workflow, sem rede, sem contas e sem repositório.
+
+## Temporal: o mínimo para entender o código
+
+O Temporal executa funções de longa duração de forma durável. Os conceitos que o código usa:
+
+| Conceito | O que é | Onde aparece |
+|---|---|---|
+| **Workflow** | Função que descreve o fluxo. O Temporal grava cada passo num histórico. Se o worker cair, outro worker reexecuta a função do começo, reaproveitando os resultados do histórico (*replay*), e ela continua de onde parou. Por isso precisa ser determinística. | `NightRunWorkflow`, `TicketWorkflow` |
+| **Activity** | Uma unidade de trabalho com efeito externo: chamar uma API, rodar um processo. Tem timeout, política de retry e heartbeat. É o equivalente aos "jobs" de uma fila. | `FactoryActivities` |
+| **Child workflow** | Workflow iniciado por outro, com histórico e ID próprios. | Um `TicketWorkflow` por ticket, com ID `<run-id>-ticket-<task-id>` |
+| **Timer durável** | Espera que sobrevive a reinícios. Um timer de 3 horas não ocupa o worker e não se perde se ele cair. | Espera pelo fim do limite de uso dos agentes |
+| **Query** | Leitura do estado de um workflow em execução, sem alterá-lo. | `progress`, usado pelo `factory:status` |
+| **Heartbeat** | Sinal periódico que a activity manda para dizer "ainda estou viva". Sem ele dentro do `heartbeat_timeout`, o Temporal considera a tentativa perdida. É também o único caminho pelo qual o cancelamento chega à activity. | `within`, a cada 15 s, com timeout de 60 s |
+| **Task queue** | Fila pela qual o worker recebe tarefas de workflows e activities. | `TEMPORAL_TASK_QUEUE` (`software-factory`) |
+
+**Não há jobs do Laravel.** As filas do Laravel (`QUEUE_CONNECTION`) vêm do template e não são usadas. Toda unidade de trabalho assíncrona é uma activity do Temporal, e o "agendamento" de uma rodada é o `factory:run` iniciando um workflow.
+
+O servidor Temporal roda em Docker (`compose.yaml`, modo `start-dev` com SQLite no volume `temporal-data`). O worker é o processo `laravel factory:worker`, que registra os dois workflows e as activities na task queue e monta as portas conforme o `.env`.
+
+## Os workflows
+
+### `NightRunWorkflow`, a rodada
+
+Arquivo: `src/workflows/night_run.rs`. ID do workflow: o `run-id` (um ID repetido é recusado).
+
+1. **Carrega o backlog** pela activity `tracker.load_backlog`. Ela traz a tarefa pedida, todas as subtarefas e as tarefas das quais elas dependem.
+2. **Planeja** com `planning::plan` ou `planning::plan_stack`. É código puro, sem activity. Só as folhas da árvore viram tickets, e cada folha recebe uma decisão:
+
+   | Decisão | Quando |
+   |---|---|
+   | `AlreadyHandled` | O status já é de desenvolvimento, revisão ou `done` |
+   | `Blocked` | O status não é de "pronta para desenvolvimento"; ou não há critérios de aceite; ou as dependências estão só no texto (fora da pilha); ou, na pilha, depende de um ticket posterior |
+   | `WaitingDependencies` | Alguma dependência não está `done` (na pilha, as de baixo contam como atendidas) |
+   | `Ready` | Pode ser desenvolvido agora |
+
+3. **Executa** um `TicketWorkflow` filho por ticket `Ready`, **um de cada vez**.
+   - Sem `--stack`, todos partem da branch base.
+   - Com `--stack`, cada um parte da branch do anterior. Um ticket já em revisão vira a base do próximo. O primeiro que não chega à revisão para a sequência, e os seguintes vão para "aguardando" com o motivo.
+   - Os *cooldowns* dos agentes passam de um ticket para o seguinte. Um perfil que esgotou o limite no ticket 2 não é tentado de novo no ticket 3 antes da hora.
+4. **Escreve o relatório** pela activity `report.write`, em Markdown e JSON.
+
+### `TicketWorkflow`, um ticket
+
+Arquivo: `src/workflows/ticket.rs`.
+
+```mermaid
+flowchart TD
+    A[tracker.update: em desenvolvimento] --> B[workspace.prepare: git worktree]
+    B --> C[agent.execute: Implement]
+    C -->|não concluiu| X[block]
+    C --> D[quality_gates.run]
+    D -->|falhou e há correções| F[agent.execute: Fix com os erros]
+    F --> D
+    D -->|falhou sem correções| X
+    D -->|passou| E[agent.execute: Review]
+    E -->|apontamentos bloqueantes e há correções| G[agent.execute: Fix com os apontamentos]
+    G --> D
+    E -->|apontamentos sem correções| X
+    E -->|aprovado| P[change.publish: commit assinado, push, PR]
+    P --> R[tracker.update: pronto para revisão + comentário]
+    X --> T[tracker.update: etiqueta de bloqueio + motivo e histórico]
+```
+
+- **Correções** usam um contador só, compartilhado entre falhas dos gates e apontamentos da revisão, limitado por `max_corrections` da política. Depois de uma correção pedida pela revisão, os gates rodam de novo antes de outra revisão.
+- **Apontamentos bloqueantes** são os da revisão com severidade diferente de `info` e `low`.
+- **Histórico (`handoff`):** cada etapa adiciona uma linha com o resumo do agente, a falha dos gates ou o limite atingido. Esse histórico vai no prompt da etapa seguinte, no comentário de bloqueio e no relatório. É o que permite que outro agente continue o trabalho.
+- **Bloqueio ou falha:**
+  - `block` é um resultado de negócio: o agente não concluiu, os gates seguem falhando ou a revisão não foi atendida. O ticket termina `Blocked`.
+  - `fail` é infraestrutura: uma activity esgotou os retries. O ticket termina `Failed` com a etapa em que parou. Nos dois casos o tracker recebe o motivo, e a rodada segue para o próximo ticket (ou para a pilha).
+
+### Revezamento de agentes (`run_agent`)
+
+Para cada etapa, o workflow percorre `agent_profiles` na ordem da política (`claude-work`, `claude`, `codex`) e pula quem está em cooldown.
+
+- Quando o agente devolve `RateLimited`:
+  - o perfil entra em cooldown até a hora de liberação informada pelo CLI, ou por `rate_limit_cooldown_secs`;
+  - o fato vai para o histórico;
+  - o próximo perfil assume a mesma etapa.
+- Se todos estiverem em cooldown, o workflow dorme num **timer durável** até o primeiro liberar e tenta de novo. O limite é `max_rate_limit_waits` esperas, e depois disso a etapa falha.
+
+Um limite de uso não é erro de activity: é um resultado normal (`AgentOutcomeStatus::RateLimited`), e quem decide o que fazer é o workflow.
+
+## As activities
+
+Arquivo: `src/workflows/activities.rs`. Cada activity só delega para a porta correspondente, dentro de `within`.
+
+| Activity | Porta | Timeout | Tentativas | Implementação real |
+|---|---|---|---|---|
+| `tracker.load_backlog` | `WorkTracker` | 2 min | 5 | `clickup.rs` |
+| `tracker.update` | `WorkTracker` | 2 min | 5 | `clickup.rs` (dry-run sem `FACTORY_CLICKUP_WRITES`) |
+| `workspace.prepare` | `Workspaces` | 10 min | 3 | `worktrees.rs` |
+| `agent.execute` | `AgentRunner` | 60 min | 2 | `agents.rs` (+ `sandbox.rs`) |
+| `quality_gates.run` | `QualityGates` | 30 min | 2 | `gates.rs` (+ `sandbox.rs`) |
+| `change.publish` | `ChangePublisher` | 5 min | 3 | `pull_requests.rs` (+ `signing.rs`) |
+| `report.write` | `ReportWriter` | 1 min | 3 | `reports.rs` |
+
+Os valores ficam em `options(timeout, tentativas)` em `ticket.rs`, com retry a partir de 5 s e `heartbeat_timeout` de 60 s.
+
+O `within` faz três coisas ao mesmo tempo:
+- roda o trabalho no contexto do Laravel;
+- manda heartbeat a cada 15 s;
+- observa o cancelamento.
+
+Se a rodada for cancelada, ele descarta o future. Como `laravel::process::Process` mata o processo filho ao ser descartado, o agente ou o `dotnet test` em andamento morre junto.
+
+**As activities precisam ser idempotentes,** porque o Temporal pode repeti-las:
+- `workspace.prepare` reaproveita o worktree se a branch já existe;
+- `change.publish` atualiza a PR existente em vez de abrir outra e usa `--force-with-lease`;
+- o agente de implementação continua a partir do que já está no worktree.
+
+## O que acontece quando...
+
+| Situação | Comportamento |
+|---|---|
+| O worker cai ou é reiniciado | Os workflows continuam por replay. A activity em andamento perde o heartbeat, e depois de 60 s o Temporal inicia outra tentativa, que conta como uma das tentativas da activity |
+| A máquina suspende | O mesmo que o caso anterior, ao acordar. Por isso o README recomenda o `systemd-inhibit` |
+| Um agente atinge o limite de uso | Revezamento e, se preciso, timer durável |
+| Uma activity esgota as tentativas | O ticket termina `Failed`, o tracker recebe o motivo e a rodada continua |
+| A rodada é cancelada pela UI ou pelo CLI do Temporal | O cancelamento chega pelo heartbeat, e o processo em andamento é encerrado |
+| O mesmo `run-id` é reutilizado | O `factory:run` recusa (`RejectDuplicate`) |
+
+## Mapa do código
+
+| Caminho | Papel |
+|---|---|
+| `src/workflows/night_run.rs` | `NightRunWorkflow` |
+| `src/workflows/ticket.rs` | `TicketWorkflow`, revezamento de agentes e `options` das activities |
+| `src/workflows/planning.rs` | Regras puras de prontidão, dependências e pilha |
+| `src/workflows/activities.rs` | Activities e `within` |
+| `src/services/ports.rs` | Portas: `WorkTracker`, `Workspaces`, `AgentRunner`, `QualityGates`, `ChangePublisher`, `ReportWriter` |
+| `src/services/simulation.rs` | Implementação simulada de todas as portas, usada por padrão e nos testes |
+| `src/services/{clickup,worktrees,agents,gates,pull_requests,reports}.rs` | Implementações reais das portas |
+| `src/services/sandbox.rs` | Montagem do `bwrap` para agentes e gates |
+| `src/services/signing.rs` | Chave GPG da automação e wrapper não interativo para o git |
+| `src/services/temporal.rs` | Conexão com o Temporal e opções do worker |
+| `src/support/factory.rs` | Tipos serializáveis trocados entre workflows e activities |
+| `src/config/factory.rs` | Configuração lida do `.env` (`FACTORY_*`, `TEMPORAL_*`, `CLICKUP_*`) |
+| `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env`), `factory:run` (inicia o workflow), `factory:status` (queries) e `factory:report` (espera o resultado) |
+| `src/console/signing.rs` | `factory:unlock`, `factory:signing-check` |
+| `policies/default.json` | Perfis de agente, status e etiquetas do tracker, limite de correções e esperas |
+| `policies/gates.json` | Checks dos gates e toolchain montado no sandbox |
+| `tickets/simulation.json` | Backlog da simulação |
+
+`src/http`, `src/models`, `resources/` e `database/` ainda são o esqueleto do template do Laravel for Rust. A fábrica não usa nenhum deles hoje.
+
+## Comandos
+
+- Testes: `cargo test`. Para filtrar por arquivo, `cargo test --test gates`.
+- Testes de fumaça com contas e toolchain reais, que são ignorados por padrão:
+  - `FACTORY_SMOKE_PROFILE=claude-work cargo test --test agents -- --ignored`;
+  - `FACTORY_GATES_SMOKE_REPO=<clone> cargo test --test gates -- --ignored`.
+- Lint e formatação: `cargo clippy --all-targets` e `cargo fmt`. Os dois precisam passar limpos.
+- Temporal local: `docker compose up -d`. A UI fica em http://localhost:8233.
+- Rodada simulada de ponta a ponta: `laravel factory:worker` num terminal e `laravel factory:run --task https://app.clickup.com/t/sim-epic` em outro.
+
+## Regras de arquitetura
+
+- **Workflows são determinísticos.**
+  - Nada de IO, relógio do sistema, aleatoriedade, leitura de ambiente ou `HashMap` com ordem de iteração relevante dentro de `night_run.rs`, `ticket.rs` e `planning.rs`.
+  - O tempo vem de `ctx.workflow_time()`, e as esperas usam `ctx.timer`.
+  - Mudar a ordem ou a quantidade de activities quebra o replay das rodadas em andamento. Termine ou cancele as rodadas abertas antes de subir um worker com um fluxo diferente.
+- **Integração nova é uma porta nova.** Uma integração com sistema externo entra como trait em `ports.rs`, ganha uma implementação real e uma em `Simulation`, e é escolhida em `factory:worker` por uma variável `FACTORY_*`. O padrão de toda variável é a simulação.
+- **Activities ficam finas.** Elas só chamam a porta dentro de `self.within(&ctx, ...)`. Toda activity nova usa o `within` e é idempotente.
+- **A regra de negócio fica no workflow, não nas implementações.** Uma porta só informa o que aconteceu, sem decidir o próximo passo. O agente avisa que atingiu o limite, e o workflow decide quem assume. O gate informa quais testes falharam, e o workflow decide se cabe outra correção.
+- **Erro de infraestrutura e resultado de negócio são coisas diferentes.** Um `Err` da porta faz a activity ser repetida e, no fim, o ticket falhar. Um resultado como "o agente não concluiu" ou "os testes falharam" volta como `Ok` com um status, para o workflow tratar.
+- **Tipos que atravessam o Temporal** ficam em `src/support/factory.rs`, com `Serialize` e `Deserialize`. Mudar um campo quebra rodadas em andamento, então prefira campos opcionais ou com `#[serde(default)]`.
+- **Processos externos** rodam por `laravel::process::Process`. Não use `std::process` nem `tokio::process` direto, porque o cancelamento depende do `kill_on_drop` dele.
+
+## Segurança
+
+Esta é a parte que não pode regredir:
+
+- **Agentes e gates rodam sempre dentro do `bwrap` de `sandbox.rs`.**
+  - Os agentes enxergam só o worktree (`/work`), o diretório do próprio perfil e o toolchain, em modo leitura.
+  - Os gates rodam sem rede.
+  - Nunca monte o `GNUPGHOME` da assinatura, o socket do `gpg-agent`, o `~/.config/gh`, o `.env` ou a home real.
+- **O `.git` do worktree é somente leitura para os agentes.** Quem faz commit e push é a publicação, nunca o agente.
+- **Escrita no tracker real** só acontece com `FACTORY_CLICKUP_WRITES=true`. Testes e desenvolvimento usam a simulação ou o dry-run.
+- **Nunca imprima, registre ou copie tokens e senhas:** `CLICKUP_TOKEN`, a senha da chave e o conteúdo do `.env`.
+- **A fábrica nunca faz merge e nunca escreve na branch base.** Ela trabalha só em branches `auto/<ticket>`, cada uma num `git worktree` fora do checkout principal.
+- **Caminhos vindos da configuração precisam ser absolutos** antes de entrar em git ou no sandbox, porque os comandos rodam dentro do worktree. Já houve bugs com `gpg.program` e com o diretório de baselines por causa disso.
+
+## Testes
+
+- Cada porta real tem um arquivo em `tests/`. Esses testes criam repositórios git temporários e trocam os CLIs (`claude`, `codex`, `dotnet`, `gh`) por scripts falsos no `PATH`. Não dependem de rede nem de contas.
+- `tests/factory_workflows.rs` sobe um Temporal local por teste (`WorkflowEnvironment`; o SDK baixa o binário na primeira execução) e roda os workflows com a `Simulation`. Um comportamento novo do workflow ganha um teste ali.
+- `tests/planning.rs` cobre as regras de planejamento sem Temporal.
+- Ao corrigir um bug, escreva o teste que o reproduz e confirme que ele falha sem a correção.
+- Os testes usam `#[laravel::test]`. Os que sobem o Temporal ou um `ActivityEnvironment` usam `#[tokio::test(flavor = "multi_thread")]`.
+
+## Estilo
+
+- Rust idiomático e direto, com nomes do domínio (ticket, rodada, gate, perfil) e funções curtas. Sem camadas especulativas.
+- Identificadores, comentários e nomes de teste ficam em inglês. Os nomes de teste descrevem o comportamento, por exemplo `a_test_that_passes_on_the_second_run_is_flaky_not_broken`.
+- Mensagens para pessoas (saída do console, comentários no tracker, descrição de PR, relatório, prompts dos agentes) ficam em português.
+- Comentários só para explicar um porquê que não é óbvio, como uma limitação do ambiente ou do SDK.
+- Ao mudar comportamento, configuração ou variáveis, atualize o `README.md` e o `.env.example`.
+- Para APIs do Laravel for Rust, consulte a documentação da versão instalada pela skill `writing-laravel-rust-apps`, em vez de deduzir a partir do Laravel PHP. Para o Temporal, siga o SDK `temporalio-sdk` 1.4 já usado no código.
 
 ## Skills
 
-Load the relevant skill under `.agents/skills/` when working on these areas:
+As skills ficam em `.agents/skills/`:
 
-- `writing-laravel-rust-apps` — Locating version-matched framework docs, application structure, resource handlers, action functions, and Rust style.
-- `database-and-models` — Models, typed queries, relationships, forward-only migrations, schema builder, and factories.
-- `validation-and-input` — Typed request bodies (`Valid<T>`), query structs (`Query<T>`), authorization hooks, and custom rules.
-- `auth-and-authorization` — Session/request authentication, auth pages, `#[policy]` structs, and permission checks.
-- `queues-and-workflows` — Queued jobs, durable workflows, events, listeners, and scheduled tasks.
-- `testing-laravel-rust-apps` — Writing feature tests, database/factory/seeder setup, faking subsystems, and testing jobs and scheduled code directly.
-- `inertia-frontend` — Building Inertia v3 + React + TypeScript pages, forms, shared props, and Vite Plus assets.
-- `upgrading-laravel-rust` — Upgrading `laravel-rust` to the latest release and applying applicable changes from the bundled `docs/upgrade.md`.
+- `writing-laravel-rust-apps`: documentação do framework na versão instalada, estrutura da aplicação e estilo de código Rust.
+- `testing-laravel-rust-apps`: `#[laravel::test]`, fakes e testes diretos.
+- `queues-and-workflows`, `database-and-models`, `validation-and-input`, `auth-and-authorization`, `inertia-frontend`: úteis só quando a aplicação web (painel, API) for desenvolvida. As filas e os workflows do Laravel não são usados pela fábrica, que usa o Temporal.
+- `upgrading-laravel-rust`: atualização do `laravel-rust`.
