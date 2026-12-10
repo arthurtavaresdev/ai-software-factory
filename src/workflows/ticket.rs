@@ -5,8 +5,9 @@ use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowContextView, WorkflowResult, WorkflowTermination};
 
 use crate::support::factory::{
-    AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, Cooldowns, GateRequest, PublishRequest, TicketOutcome,
-    TicketProgress, TicketRequest, TicketStatus, TrackerUpdate, Workspace, WorkspaceRequest,
+    AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, Cooldowns, GateRequest, PublishRequest, ReviewFinding,
+    StepKind, StepStatus, TicketOutcome, TicketProgress, TicketRequest, TicketStatus, TicketStep, TrackerUpdate,
+    Workspace, WorkspaceRequest,
 };
 use crate::workflows::FactoryActivities;
 use crate::workflows::activities::HEARTBEAT_INTERVAL;
@@ -44,10 +45,14 @@ struct TicketRun {
     corrections: u32,
     test_summary: Option<String>,
     workspace: Option<Workspace>,
+    steps: Vec<TicketStep>,
+    findings: Vec<ReviewFinding>,
+    started_at: u64,
 }
 
 impl TicketRun {
     fn new(ctx: WorkflowContext<TicketWorkflow>, request: TicketRequest) -> Self {
+        let started_at = epoch_secs(ctx.workflow_time());
         let item = &request.ticket.item;
         let progress = TicketProgress {
             task_id: item.task_id.clone(),
@@ -56,6 +61,8 @@ impl TicketRun {
             status: Some(TicketStatus::InProgress),
             stage: "starting".to_owned(),
             agent: None,
+            started_at,
+            ..Default::default()
         };
         ctx.state_mut(|s| s.progress = progress);
 
@@ -67,6 +74,9 @@ impl TicketRun {
             corrections: 0,
             test_summary: None,
             workspace: None,
+            steps: Vec::new(),
+            findings: Vec::new(),
+            started_at,
         }
     }
 
@@ -81,6 +91,7 @@ impl TicketRun {
             add_tag: Some(statuses.in_development_tag.clone()),
             remove_tags: vec![statuses.ready_for_review_tag.clone(), statuses.blocked_tag.clone()],
             comment: format!("Automação iniciou o desenvolvimento na rodada {}.", self.request.run_id),
+            run_id: Some(self.request.run_id.clone()),
         })
         .await?;
 
@@ -108,6 +119,7 @@ impl TicketRun {
 
         loop {
             self.stage("quality_gates", None);
+            let step = self.begin_step(StepKind::QualityGates, None);
             let gates = self
                 .ctx
                 .execute_activity(
@@ -115,11 +127,20 @@ impl TicketRun {
                     GateRequest {
                         task_id: task_id.clone(),
                         workspace: workspace.clone(),
+                        run_id: Some(self.request.run_id.clone()),
                     },
                     options(1800, 2),
                 )
                 .await?;
             self.test_summary = Some(gates.summary());
+            self.end_step(step, |s| {
+                s.status = if gates.passed {
+                    StepStatus::Completed
+                } else {
+                    StepStatus::Failed
+                };
+                s.summary = gates.summary();
+            });
 
             if !gates.passed {
                 self.handoff
@@ -134,7 +155,7 @@ impl TicketRun {
                         .await;
                 }
 
-                self.corrections += 1;
+                self.add_correction();
                 let fix = self
                     .run_agent(AgentRole::Fix, &workspace, Some(gates.summary()))
                     .await?;
@@ -152,6 +173,7 @@ impl TicketRun {
                     .block(format!("A revisão não foi concluída: {}", review.summary))
                     .await;
             }
+            self.findings = review.findings.clone();
 
             let blocking: Vec<String> = review
                 .findings
@@ -173,7 +195,7 @@ impl TicketRun {
                     .await;
             }
 
-            self.corrections += 1;
+            self.add_correction();
             let fix = self.run_agent(AgentRole::Fix, &workspace, Some(findings)).await?;
             if fix.status != AgentOutcomeStatus::Completed {
                 return self
@@ -186,6 +208,7 @@ impl TicketRun {
         }
 
         self.stage("publishing", None);
+        let step = self.begin_step(StepKind::Publish, None);
         let change = self
             .ctx
             .execute_activity(
@@ -201,6 +224,11 @@ impl TicketRun {
                 options(300, 3),
             )
             .await?;
+        self.end_step(step, |s| {
+            s.status = StepStatus::Completed;
+            s.summary = change.url.clone();
+        });
+        self.ctx.state_mut(|s| s.progress.change_url = Some(change.url.clone()));
 
         self.stage("marking_ready_for_review", None);
         self.update_tracker(TrackerUpdate {
@@ -217,6 +245,7 @@ impl TicketRun {
                 self.test_summary.clone().unwrap_or_default(),
                 self.corrections
             ),
+            run_id: Some(self.request.run_id.clone()),
         })
         .await?;
 
@@ -244,6 +273,7 @@ impl TicketRun {
                 }
 
                 self.stage(&format!("{role:?}").to_lowercase(), Some(profile.name.clone()));
+                let step = self.begin_step(role.into(), Some(profile.name.clone()));
                 let outcome = self
                     .ctx
                     .execute_activity(
@@ -257,10 +287,18 @@ impl TicketRun {
                             ticket: self.request.ticket.clone(),
                             handoff: self.handoff.clone(),
                             diagnostics: diagnostics.clone(),
+                            step,
                         },
                         options(3600, 2),
                     )
                     .await?;
+                self.end_step(step, |s| {
+                    s.status = outcome.status.into();
+                    s.summary = outcome.summary.clone();
+                    s.findings = outcome.findings.clone();
+                    s.transcript = outcome.transcript.clone();
+                    s.usage = outcome.usage.clone();
+                });
 
                 if outcome.status != AgentOutcomeStatus::RateLimited {
                     self.handoff
@@ -280,8 +318,7 @@ impl TicketRun {
                 return Ok(AgentOutcome {
                     status: AgentOutcomeStatus::Failed,
                     summary: "Todos os perfis de agente atingiram o limite de uso".to_owned(),
-                    retry_after_secs: None,
-                    findings: Vec::new(),
+                    ..Default::default()
                 });
             }
 
@@ -307,6 +344,7 @@ impl TicketRun {
                 self.request.run_id,
                 self.handoff.join("\n- ")
             ),
+            run_id: Some(self.request.run_id.clone()),
         })
         .await?;
 
@@ -328,6 +366,7 @@ impl TicketRun {
                     "Automação interrompida na rodada {}.\nMotivo: {reason}",
                     self.request.run_id
                 ),
+                run_id: Some(self.request.run_id.clone()),
             })
             .await;
 
@@ -341,8 +380,15 @@ impl TicketRun {
         Ok(())
     }
 
-    fn finish(&self, status: TicketStatus, summary: String, change_url: Option<String>) -> TicketOutcome {
+    fn finish(&mut self, status: TicketStatus, summary: String, change_url: Option<String>) -> TicketOutcome {
+        let now = self.now();
+        for step in self.steps.iter_mut().filter(|s| s.status == StepStatus::Running) {
+            step.status = StepStatus::Failed;
+            step.finished_at = Some(now);
+        }
+        let steps = self.steps.clone();
         self.ctx.state_mut(|s| {
+            s.progress.steps = steps;
             s.progress.status = Some(status);
             s.progress.stage = "done".to_owned();
             s.progress.agent = None;
@@ -365,7 +411,49 @@ impl TicketRun {
             base_branch: workspace
                 .map(|w| w.base_branch.clone())
                 .or_else(|| self.request.base_branch.clone()),
+            steps: self.steps.clone(),
+            findings: self.findings.clone(),
+            started_at: self.started_at,
+            finished_at: now,
         }
+    }
+
+    fn begin_step(&mut self, kind: StepKind, profile: Option<String>) -> u32 {
+        let index = u32::try_from(self.steps.len()).unwrap_or(u32::MAX);
+        self.steps.push(TicketStep {
+            index,
+            kind,
+            profile,
+            status: StepStatus::Running,
+            summary: String::new(),
+            findings: Vec::new(),
+            transcript: None,
+            usage: None,
+            started_at: self.now(),
+            finished_at: None,
+        });
+        self.publish_steps();
+        index
+    }
+
+    fn end_step(&mut self, index: u32, update: impl FnOnce(&mut TicketStep)) {
+        let now = self.now();
+        if let Some(step) = self.steps.get_mut(index as usize) {
+            update(step);
+            step.finished_at = Some(now);
+        }
+        self.publish_steps();
+    }
+
+    fn publish_steps(&self) {
+        let steps = self.steps.clone();
+        self.ctx.state_mut(|s| s.progress.steps = steps);
+    }
+
+    fn add_correction(&mut self) {
+        self.corrections += 1;
+        let corrections = self.corrections;
+        self.ctx.state_mut(|s| s.progress.corrections = corrections);
     }
 
     fn stage(&self, stage: &str, agent: Option<String>) {

@@ -340,6 +340,7 @@ pub fn outcome(provider: &str, role: AgentRole, stdout: &str, stderr: &str, exit
             summary: short(&last_message),
             retry_after_secs: None,
             findings,
+            ..Default::default()
         };
     }
 
@@ -349,6 +350,7 @@ pub fn outcome(provider: &str, role: AgentRole, stdout: &str, stderr: &str, exit
             summary: "Limite de uso atingido".to_owned(),
             retry_after_secs: resets_at.map(|at| at.saturating_sub(now).max(60)),
             findings: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -392,6 +394,7 @@ fn failed(summary: String) -> AgentOutcome {
         summary,
         retry_after_secs: None,
         findings: Vec::new(),
+        ..Default::default()
     }
 }
 

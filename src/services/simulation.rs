@@ -315,5 +315,6 @@ fn outcome(
         summary,
         retry_after_secs,
         findings,
+        ..Default::default()
     }
 }

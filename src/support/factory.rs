@@ -144,6 +144,14 @@ pub struct TicketOutcome {
     pub branch: Option<String>,
     #[serde(default)]
     pub base_branch: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<TicketStep>,
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub finished_at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -154,6 +162,14 @@ pub struct TicketProgress {
     pub status: Option<TicketStatus>,
     pub stage: String,
     pub agent: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<TicketStep>,
+    #[serde(default)]
+    pub change_url: Option<String>,
+    #[serde(default)]
+    pub corrections: u32,
+    #[serde(default)]
+    pub started_at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -161,6 +177,88 @@ pub struct RunProgress {
     pub run_id: String,
     pub stage: String,
     pub tickets: Vec<TicketProgress>,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub cooldowns: Cooldowns,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    Implement,
+    Fix,
+    Review,
+    QualityGates,
+    Publish,
+}
+
+impl From<AgentRole> for StepKind {
+    fn from(role: AgentRole) -> Self {
+        match role {
+            AgentRole::Implement => Self::Implement,
+            AgentRole::Fix => Self::Fix,
+            AgentRole::Review => Self::Review,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Running,
+    Completed,
+    RateLimited,
+    Failed,
+}
+
+impl From<AgentOutcomeStatus> for StepStatus {
+    fn from(status: AgentOutcomeStatus) -> Self {
+        match status {
+            AgentOutcomeStatus::Completed => Self::Completed,
+            AgentOutcomeStatus::RateLimited => Self::RateLimited,
+            AgentOutcomeStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+/// One station a ticket went through: an agent attempt, a gate run or the publication. Kept in the
+/// ticket's progress while it runs and in the report afterwards, so the panel and the report can
+/// show what each agent did, with its transcript and usage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketStep {
+    pub index: u32,
+    pub kind: StepKind,
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub status: StepStatus,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub usage: Option<AgentUsage>,
+    pub started_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub turns: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,11 +285,12 @@ pub enum AgentRole {
     Review,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOutcomeStatus {
     Completed,
     RateLimited,
+    #[default]
     Failed,
 }
 
@@ -213,9 +312,11 @@ pub struct AgentRequest {
     pub ticket: TicketContext,
     pub handoff: Vec<String>,
     pub diagnostics: Option<String>,
+    #[serde(default)]
+    pub step: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewFinding {
     pub severity: String,
     pub message: String,
@@ -239,12 +340,17 @@ impl std::fmt::Display for ReviewFinding {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentOutcome {
     pub status: AgentOutcomeStatus,
     pub summary: String,
     pub retry_after_secs: Option<u64>,
     pub findings: Vec<ReviewFinding>,
+    #[serde(default)]
+    pub usage: Option<AgentUsage>,
+    /// Path of the raw transcript, relative to the artifacts directory.
+    #[serde(default)]
+    pub transcript: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,13 +396,15 @@ pub struct PublishedChange {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackerUpdate {
     pub task_id: String,
     pub status: Option<String>,
     pub add_tag: Option<String>,
     pub remove_tags: Vec<String>,
     pub comment: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,4 +418,6 @@ pub struct WorkspaceRequest {
 pub struct GateRequest {
     pub task_id: String,
     pub workspace: Workspace,
+    #[serde(default)]
+    pub run_id: Option<String>,
 }

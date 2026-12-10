@@ -198,6 +198,7 @@ fn request(role: AgentRole) -> AgentRequest {
         },
         handoff: Vec::new(),
         diagnostics: None,
+        step: 0,
     }
 }
 

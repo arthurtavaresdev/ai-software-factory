@@ -8,4 +8,5 @@ pub mod sandbox;
 pub mod signing;
 pub mod simulation;
 pub mod temporal;
+pub mod transcripts;
 pub mod worktrees;
