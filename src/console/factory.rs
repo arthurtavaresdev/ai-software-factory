@@ -95,7 +95,8 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
             let (mounts, env) = GateConfig::read(Path::new(&factory.gates_path))
                 .map_err(failure)?
                 .toolchain();
-            Arc::new(CliAgents::new(factory.agent_timeout_secs, mounts, env))
+            let artifacts = std::path::absolute(&factory.artifacts_path)?;
+            Arc::new(CliAgents::new(factory.agent_timeout_secs, mounts, env).transcripts(artifacts))
         }
         "simulation" => simulation.clone(),
         other => return Err(laravel::Error::msg(format!("FACTORY_AGENTS inválido: {other}"))),

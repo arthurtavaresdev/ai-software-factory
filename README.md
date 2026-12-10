@@ -260,6 +260,20 @@ Um limite de uso, lido do `rate_limit_event` do Claude ou das mensagens de erro 
 
 Teste de fumaça com a conta real, que gasta muito pouco: `FACTORY_SMOKE_PROFILE=claude-work cargo test --test agents -- --ignored`.
 
+### Transcripts
+
+Cada execução de agente guarda a conversa inteira, e não só o resumo final, em `FACTORY_ARTIFACTS_PATH/runs/<run-id>/transcripts/<task-id>/`:
+
+| Arquivo | Conteúdo |
+|---|---|
+| `03-review-claude.jsonl` | O stream bruto do CLI (`stream-json` do Claude, `--json` do Codex): pensamento, mensagens, ferramentas, comandos e resultado |
+| `03-review-claude.prompt.md` | O prompt enviado ao agente |
+| `03-review-claude.stderr.log` | O stderr do CLI |
+
+O prefixo é o índice da etapa no ticket, seguido do papel e do perfil. O `.jsonl` é escrito enquanto o agente trabalha, então dá para acompanhar uma etapa em andamento com `tail -f`. Quando o Temporal repete a activity, a nova tentativa grava `03-review-claude.retry-2.*` e a anterior fica intacta.
+
+O caminho do `.jsonl` e o uso da execução (tokens, cache, custo, turnos e duração, lidos do evento `result` do Claude ou dos `turn.completed` do Codex) ficam no passo do ticket, no `report.json`. Quem grava os arquivos é o worker, fora do sandbox: o agente nunca enxerga o diretório de artifacts. Os transcripts podem conter trechos do código e das saídas de comandos do repositório-alvo, então trate esse diretório como o próprio repositório. Na simulação, cada etapa grava um transcript curto e um uso fictício.
+
 ## Quality gates
 
 Com `FACTORY_GATES=sandbox`, os checks de `policies/gates.json` rodam em ordem no worktree: `dotnet restore`, `dotnet build` e `dotnet test`. Eles param no primeiro que falha. Cada check roda num `bwrap` sem rede e sem nada da máquina além do worktree e do cache `~/.nuget/packages`, montado em modo leitura. Os gates nunca executam o código dos agentes com acesso à internet nem aos seus arquivos. Um pacote novo que não esteja no cache faz o restore falhar.
@@ -292,7 +306,8 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 | `src/services/ports.rs` | Interfaces de ClickUp, workspace, agentes, quality gates, publicação e relatório |
 | `src/services/worktrees.rs` | Um `git worktree` por ticket, com base configurável para a pilha |
 | `src/services/pull_requests.rs` | Commit assinado, push e PR no GitHub com o template do repositório |
-| `src/services/agents.rs` | Claude Code e Codex headless, prompts e leitura do resultado |
+| `src/services/agents.rs` | Claude Code e Codex headless, prompts, leitura do resultado e do uso, transcript ao vivo |
+| `src/services/transcripts.rs` | Arquivos de transcript por etapa e leitura do stream do Claude e do Codex em entradas legíveis |
 | `src/services/gates.rs` | Quality gates offline em sandbox, com comparação contra a base |
 | `src/services/sandbox.rs` | Isolamento dos agentes com bubblewrap |
 | `src/services/simulation.rs` | Implementação simulada das interfaces |
