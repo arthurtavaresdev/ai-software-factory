@@ -140,6 +140,39 @@ Se a rodada for cancelada, ele descarta o future. Como `laravel::process::Proces
 | A rodada é cancelada pela UI ou pelo CLI do Temporal | O cancelamento chega pelo heartbeat, e o processo em andamento é encerrado |
 | O mesmo `run-id` é reutilizado | O `factory:run` recusa (`RejectDuplicate`) |
 
+## Assinatura dos commits
+
+O código fica em `src/services/signing.rs` (`SigningKey`), `src/services/pull_requests.rs` (uso na publicação) e `src/console/signing.rs` (`factory:unlock`, `factory:signing-check`). O passo a passo para criar a chave e o que fazer quando aparece "Unverified" estão no `README.md`.
+
+**Modelo.**
+- A automação tem uma chave GPG própria, num `GNUPGHOME` próprio, com o `gpg-agent` daquele diretório.
+- A senha é carregada uma vez por boot com `gpg-preset-passphrase`, a partir do Bitwarden, e fica no agente até ele reiniciar (`max-cache-ttl` alto).
+- Durante esse tempo, qualquer processo com acesso ao diretório ou ao socket do agente consegue assinar. A garantia de que só a publicação assina vem do sandbox: agentes e gates nunca enxergam esse diretório.
+
+**Ciclo de vida.**
+
+| Momento | O que acontece |
+|---|---|
+| `SigningKey::new` | Recusa um fingerprint que não tenha 40 caracteres hexadecimais e um `GNUPGHOME` que não seja do usuário atual com permissão 0700. O caminho é canonicalizado |
+| `factory:unlock` → `unlock` | Valida o `gpg-agent.conf` (`check_agent_config`), acha o keygrip da chave, recarrega o agente, faz o preset da senha e roda `check`. Se o `check` falhar, faz `--forget` da senha |
+| `factory:worker` | Com `FACTORY_PULL_REQUESTS=true`, roda `check` antes de registrar o worker e não sobe se a chave estiver bloqueada |
+| `check` | Num repositório temporário, assina um commit vazio e verifica com `git verify-commit --raw`. Exige a linha `VALIDSIG <fingerprint>`: uma assinatura válida de outra chave não basta |
+| `GitHubPublisher::commit` | Faz `reset --soft` até o `merge-base` com a base, `add --all` e um único commit assinado com as opções de `git_options`. Depois confere com `signed` antes do push |
+
+**Regras.**
+- **Configuração só por `git -c`.** A assinatura usa `user.signingkey=<fingerprint>!` (o `!` força essa chave, e não uma subchave qualquer), `commit.gpgsign=true`, `gpg.format=openpgp` e `gpg.program=<wrapper>`, passados só naquele comando. Nunca altere o git config do repositório-alvo nem o global.
+- **Nunca pedir senha.** O wrapper `gpg-noninteractive` chama `gpg --batch --no-tty --pinentry-mode error`. Uma chave bloqueada precisa falhar na hora, e não abrir um pinentry que trava a activity até o timeout.
+- **O caminho do wrapper é absoluto.** O git roda dentro do worktree, e um `gpg.program` relativo não é encontrado lá (já foi um bug).
+- **O ambiente é controlado.**
+  - Os processos de assinatura recebem `GNUPGHOME` explícito, `LC_ALL=C` (para o `verify-commit --raw` sair em formato previsível) e `GIT_TERMINAL_PROMPT=0`.
+  - O `check` também ignora o git config global e o do sistema.
+  - Os comandos git da publicação rodam com `core.hooksPath=/dev/null`, para que nenhum hook do repositório-alvo rode com a chave desbloqueada.
+- **A publicação é idempotente.** Se a branch já tem exatamente um commit desde a base, assinado pela chave, e o worktree está limpo, o commit é reaproveitado. Repetir a activity não muda o SHA e não força um push diferente.
+- **A senha nunca aparece.** Ela é passada ao `gpg-preset-passphrase` pela stdin, nunca por argumento, variável de ambiente ou log. A sessão do Bitwarden vive só durante a leitura, e o cofre é trancado em seguida. `BW_SESSION` e `BW_PASSWORD` do ambiente são ignorados.
+- **Autoria e verificação no GitHub não são responsabilidade do código.** O autor vem do git config do repositório-alvo. O "Verified" depende de o e-mail do autor ser um UID da chave e estar verificado na conta.
+
+Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma chave GPG descartável num diretório temporário e nunca tocam a chave real.
+
 ## Mapa do código
 
 | Caminho | Papel |

@@ -136,29 +136,99 @@ Enquanto `FACTORY_CLICKUP_WRITES` não for `true`, nada é escrito no ClickUp: a
 
 ## Assinatura dos commits
 
-Os commits são assinados por uma chave GPG exclusiva, num `GNUPGHOME` próprio. A senha da chave fica num item Login do Bitwarden. Desbloqueie uma vez depois de ligar o PC:
+Toda PR aberta pela fábrica tem um único commit assinado com GPG, que aparece como **Verified** no GitHub. A assinatura serve para duas coisas:
+- **Origem:** o revisor sabe que o commit saiu da automação, e não de alguém usando o seu nome.
+- **Integridade:** sabe também que o conteúdo não mudou depois da assinatura.
+
+Muitos repositórios exigem commits assinados na proteção de branch.
+
+### Por que uma chave exclusiva
+
+A fábrica assina sozinha, de madrugada, sem ninguém para digitar senha. Para isso a senha da chave precisa ficar carregada no `gpg-agent` a noite toda. Se fosse a sua chave pessoal, qualquer processo com acesso ao agente poderia assinar em seu nome durante esse tempo. Por isso a automação usa:
+
+- **uma chave só para ela**, num `GNUPGHOME` próprio (permissão 0700), separado do seu `~/.gnupg`;
+- **um `gpg-agent` próprio**, o daquele diretório, onde só essa chave fica desbloqueada;
+- **a senha guardada no Bitwarden**, para não ficar em arquivo nem no `.env`.
+
+Os agentes de IA e os testes rodam em sandbox, sem acesso a esse `GNUPGHOME` nem ao socket do agente (`/run/user/<uid>/gnupg/`). Assim, mesmo com a chave desbloqueada, um agente não consegue assinar nada.
+
+### Configurar uma vez
+
+1. Crie o diretório e a chave. A identidade **precisa** estar no formato `Nome <email>`, com o e-mail entre `< >`. Sem os sinais, o GitHub não reconhece o e-mail e os commits aparecem como *Unverified*.
+
+   ```sh
+   export GNUPGHOME=~/.local/share/factory/gnupg
+   mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+   gpg --quick-generate-key "Automação <voce@exemplo.com>" ed25519 sign 2y
+   gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}'   # fingerprint
+   ```
+
+2. Permita que a senha seja carregada de fora e que dure a noite toda. Sem o `max-cache-ttl`, ela expira em 2 horas, que é o padrão do GnuPG, e o `factory:unlock` recusa a configuração:
+
+   ```sh
+   printf 'allow-preset-passphrase\nmax-cache-ttl 31536000\n' >> "$GNUPGHOME/gpg-agent.conf"
+   gpg-connect-agent reloadagent /bye
+   ```
+
+3. Cadastre a chave pública no GitHub. O e-mail da chave precisa estar verificado na sua conta:
+
+   ```sh
+   gpg --armor --export <fingerprint> > automacao.asc
+   gh auth refresh -h github.com -s admin:gpg_key
+   gh gpg-key add automacao.asc -t "AI Software Factory"
+   ```
+
+4. Guarde a senha da chave no campo **Senha** de um item do tipo **Login** no Bitwarden, faça `bw login` uma vez e pegue o UUID do item (`bw get item "<nome>" | jq -r .id`).
+
+5. Preencha o `.env`:
+
+   | Variável | Conteúdo |
+   |---|---|
+   | `FACTORY_SIGNING_GNUPGHOME` | o diretório do passo 1 |
+   | `FACTORY_SIGNING_FINGERPRINT` | o fingerprint completo, com 40 caracteres |
+   | `FACTORY_SIGNING_BITWARDEN_ITEM` | o UUID do item do passo 4 |
+
+### Desbloquear depois de ligar o PC
 
 ```sh
 laravel factory:unlock            # bw pede a senha mestra; a senha da chave vai para o gpg-agent
 laravel factory:signing-check     # assina e verifica um commit descartável
 ```
 
-O `factory:unlock` abre o cofre, lê o campo Senha do item, carrega a senha no `gpg-agent` com `gpg-preset-passphrase`, confirma a assinatura e tranca o cofre de novo. Use `--manual` para digitar a senha da chave.
+O `factory:unlock`:
+1. abre o cofre e lê a senha do item;
+2. carrega a senha no `gpg-agent` do diretório com `gpg-preset-passphrase`;
+3. assina e verifica um commit de teste;
+4. tranca o cofre de novo.
 
-A senha carregada expira pelo `max-cache-ttl` do agente (o padrão do GnuPG é 2 horas). Por isso o `gpg-agent.conf` do diretório da chave precisa conter:
+Se a verificação falhar, a senha é descarregada do agente. Use `--manual` para digitar a senha da chave em vez de ler do Bitwarden.
 
-```
-allow-preset-passphrase
-max-cache-ttl 31536000
-```
+O desbloqueio vale até o `gpg-agent` reiniciar ou o PC desligar. Com `FACTORY_PULL_REQUESTS=true`, o `factory:worker` faz a mesma verificação ao subir e se recusa a iniciar se a chave estiver bloqueada. Assim, a rodada não descobre de madrugada que não consegue publicar.
 
-Assim o desbloqueio vale até o `gpg-agent` reiniciar ou o PC desligar. Enquanto ele vale, qualquer processo do seu usuário com acesso ao socket do agente consegue assinar: agentes de IA e testes precisam rodar isolados, sem acesso ao `GNUPGHOME` da chave nem a `/run/user/<uid>/gnupg/`.
+### Como a publicação assina
 
-| Variável | Conteúdo |
-|---|---|
-| `FACTORY_SIGNING_GNUPGHOME` | diretório GPG exclusivo, permissão 0700 |
-| `FACTORY_SIGNING_FINGERPRINT` | fingerprint completo da chave de assinatura |
-| `FACTORY_SIGNING_BITWARDEN_ITEM` | UUID do item Login com a senha da chave |
+Na etapa de publicação, a fábrica:
+
+1. junta todo o trabalho do ticket desde a base num commit `<ID>: <nome do ticket>`, com o link do ticket no corpo;
+2. assina passando a configuração só naquele comando (`git -c user.signingkey=<fingerprint>! -c commit.gpgsign=true -c gpg.program=...`), sem mexer no git config do repositório nem no seu;
+3. usa como `gpg.program` um wrapper que chama `gpg --batch --no-tty --pinentry-mode error`, para que uma chave bloqueada **falhe** em vez de abrir uma janela de senha que ninguém vai ver;
+4. confere com `git verify-commit` que a assinatura é válida e é dessa chave, e só depois faz o push.
+
+Se a branch já tem um único commit assinado pela chave e nada mudou, ele é reaproveitado. Por isso repetir a publicação não gera commits novos.
+
+O autor do commit é o `user.name` e o `user.email` do git do repositório-alvo. Para o GitHub mostrar *Verified*, esse e-mail precisa ser um dos e-mails da chave e estar verificado na conta.
+
+### Quando aparece "Unverified"
+
+| Motivo no GitHub | Causa | Como resolver |
+|---|---|---|
+| `bad_email` | O e-mail do autor não está entre os UIDs da chave | `gpg --quick-add-uid <fingerprint> "Nome <email>"` |
+| `no_user` | O e-mail do autor não pertence a nenhuma conta do GitHub | Adicione e verifique o e-mail na conta, ou mude o `user.email` do repositório-alvo |
+| A chave aparece sem e-mails em Settings › SSH and GPG keys | A identidade foi criada sem `< >` | Mesmo comando, com o e-mail entre `< >` |
+| `unverified_email` | O e-mail da chave não está verificado na conta | Verifique o e-mail no GitHub |
+| `unknown_key` | A chave pública não está cadastrada | `gh gpg-key add` |
+
+Depois de alterar os UIDs, exporte a chave de novo, apague a entrada antiga no GitHub e cadastre a nova. O GitHub reavalia os commits já enviados, então não é preciso reassinar nem fazer force-push.
 
 ## Worktrees e pilha
 
