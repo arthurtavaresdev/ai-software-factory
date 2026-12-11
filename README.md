@@ -96,6 +96,8 @@ laravel factory:report <run-id>      # espera o fim e imprime o relatório
 
 Repita `--task` para incluir outras tarefas. Use `--run-id` para escolher o identificador. Um ID já usado é recusado. Se o worker parar no meio da rodada, basta iniciá-lo de novo: o Temporal retoma do ponto em que parou. O histórico fica no volume `temporal-data`.
 
+Ctrl+C (ou `SIGTERM`) para o worker: ele deixa de pegar tarefas, dá 10 s às activities em andamento e cancela as que não terminaram, encerrando o agente ou o gate que estiver rodando. A etapa cancelada é repetida pelo Temporal quando um worker voltar, como numa queda. Um segundo Ctrl+C sai na hora.
+
 O `systemd-inhibit` impede que a máquina suspenda enquanto o worker roda, mas a tela continua bloqueando normalmente. Sem ele, uma suspensão no meio da noite congela o agente que estiver rodando. Ao acordar, o Temporal dá aquela tentativa como perdida, porque o heartbeat parou, e começa outra, que continua do que já está no worktree: a rodada não se perde, mas as horas de suspensão sim. Fora do systemd, rode só `laravel factory:worker`.
 
 O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.

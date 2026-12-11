@@ -142,7 +142,10 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
     let runtime = Runtime::from_current_tokio(Default::default()).map_err(failure)?;
     let options = temporal::worker_options(&temporal_config.task_queue, activities).map_err(failure)?;
     let worker = Worker::new(&runtime, client, options).map_err(failure)?;
-    let shutdown = console.trap_shutdown()?;
+    // `trap_shutdown` only delivers signals while the command's future is polled, and the worker below
+    // blocks that future, so the signals are listened to directly instead.
+    let shutdown = console.shutdown();
+    let force = console.shutdown();
 
     console.info(format!(
         "Worker conectado a {} na fila {}. Tracker: {}{}. Workspaces: {}. Publicação: {}. Agentes: {}. Quality gates: {}.",
@@ -176,8 +179,22 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
             "simulação"
         }
     ));
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(worker.run_until(shutdown.wait())))
-        .map_err(failure)?;
+    console.line("Ctrl+C encerra o worker.");
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(worker.run_until(async {
+            shutdown.await;
+            console.warn(format!(
+                "Encerrando: as activities em andamento têm {} s para terminar antes de serem canceladas. Ctrl+C de novo força a saída.",
+                temporal::SHUTDOWN_GRACE.as_secs()
+            ));
+            tokio::spawn(async move {
+                force.await;
+                // The agents and gates run in bwrap with --die-with-parent, so they die with the worker.
+                std::process::exit(130);
+            });
+        }))
+    })
+    .map_err(failure)?;
     console.info("Worker encerrado.");
 
     Ok(0)

@@ -139,6 +139,7 @@ Se a rodada for cancelada, ele descarta o future. Como `laravel::process::Proces
 | Um agente atinge o limite de uso | Revezamento e, se preciso, timer durável |
 | Uma activity esgota as tentativas | O ticket termina `Failed`, o tracker recebe o motivo e a rodada continua |
 | A rodada é cancelada pela UI ou pelo CLI do Temporal | O cancelamento chega pelo heartbeat, e o processo em andamento é encerrado |
+| O worker recebe Ctrl+C ou `SIGTERM` | Para de pegar tarefas e dá `SHUTDOWN_GRACE` (10 s, em `temporal.rs`) às activities em andamento. Depois o SDK as cancela, o `within` descarta o trabalho e o processo do agente ou do gate morre. O Temporal repete a activity no próximo worker, e isso conta como uma tentativa. Um segundo Ctrl+C sai na hora |
 | O mesmo `run-id` é reutilizado | O `factory:run` recusa (`RejectDuplicate`) |
 
 ## Assinatura dos commits
@@ -193,7 +194,7 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/services/telemetry.rs` | OpenTelemetry: IDs determinísticos por (rodada, ticket), spans das etapas (`Traced`), `TracedReports` e o provider OTLP/HTTP |
 | `src/support/factory.rs` | Tipos serializáveis trocados entre workflows e activities |
 | `src/config/factory.rs` | Configuração lida do `.env` (`FACTORY_*`, `TEMPORAL_*`, `CLICKUP_*`) |
-| `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env`), `factory:run` (inicia o workflow), `factory:status` (queries) e `factory:report` (espera o resultado) |
+| `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env` e para no Ctrl+C pelo `console.shutdown()`, porque o `trap_shutdown` não recebe sinais enquanto o worker bloqueia o comando), `factory:run` (inicia o workflow), `factory:status` (queries) e `factory:report` (espera o resultado) |
 | `src/console/signing.rs` | `factory:unlock`, `factory:signing-check` |
 | `src/services/dashboard.rs` | Leitura das rodadas para o painel e o `factory:status`: queries no Temporal para as rodadas em andamento, `report.json` (ou o resultado do workflow) para as encerradas, e validação do caminho dos transcripts |
 | `src/http/handlers/dashboard.rs`, `src/routes/web.rs` | Rotas e handlers do painel |

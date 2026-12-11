@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_sdk::{WorkerOptions, WorkerOptionsBuilder};
 
@@ -14,9 +16,14 @@ pub async fn connect(config: &Temporal) -> PortResult<Client> {
     )?)
 }
 
+/// How long the activities in flight get after Ctrl+C before the worker cancels them. Cancelling drops
+/// the work, which kills the agent or gate process it runs, and Temporal retries it on the next worker.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 pub fn worker_options(task_queue: &str, activities: FactoryActivities) -> PortResult<WorkerOptions> {
     Ok(register(WorkerOptions::new(task_queue))?
         .register_activities(activities)
+        .graceful_shutdown_period(SHUTDOWN_GRACE)
         .build())
 }
 
