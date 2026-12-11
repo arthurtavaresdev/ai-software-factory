@@ -100,6 +100,23 @@ O `systemd-inhibit` impede que a máquina suspenda enquanto o worker roda, mas a
 
 O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.
 
+## Traces (OpenTelemetry)
+
+Cada ticket vira um trace. A raiz é `factory.ticket`, e há um span por tentativa de cada etapa: `factory.agent.execute`, `factory.quality_gates.run`, `factory.change.publish`, `factory.workspace.prepare` e `factory.tracker.update`. A rodada tem um trace próprio, `factory.run`, com o `report.write` e links para os tickets.
+
+Os atributos ficam em `factory.*`: rodada, ticket, perfil e papel do agente, tentativa, resultado, gates, quantidade de achados (total e bloqueantes) e uso (tokens, custo, tempo). Prompt, diff, transcript, texto do ticket e mensagens de erro nunca entram. Um span com falha diz só que falhou, e o erro completo fica no log do worker.
+
+Para ver no Grafana local (Tempo):
+
+```sh
+docker compose --profile observability up -d   # Grafana em http://localhost:3000, OTLP em 4318
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 laravel factory:worker
+```
+
+No Grafana, abra Explore → Tempo e busque por `{ name = "factory.ticket" }` ou pelo atributo `factory.run_id`. Para o Datadog, aponte `OTEL_EXPORTER_OTLP_ENDPOINT` para um Datadog Agent com OTLP habilitado (`http://localhost:4318`). Para outro serviço OTLP/HTTP, use `OTEL_EXPORTER_OTLP_HEADERS` para a chave.
+
+Sem `OTEL_EXPORTER_OTLP_ENDPOINT` (ou com `OTEL_SDK_DISABLED=true`), nada é exportado e o Laravel segue com o comportamento padrão. Os IDs são derivados da rodada e do ticket, então tentativas repetidas e workers diferentes caem no mesmo trace. A raiz do ticket é enviada quando o relatório é escrito, com o início e o fim gravados pelo workflow. Até lá, as etapas já aparecem no Tempo, só que sem o span pai.
+
 ## Configuração
 
 | Variável | Padrão |
@@ -125,6 +142,8 @@ O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.
 | `FACTORY_AGENT_TIMEOUT_SECS` | `1800` |
 | `FACTORY_GATES` | `simulation`. Com `sandbox`, roda os checks reais de `FACTORY_GATES_PATH` (exige `FACTORY_REPOSITORY_PATH`) |
 | `FACTORY_GATES_PATH` | `policies/gates.json` |
+| `OTEL_SERVICE_NAME` | `ai-software-factory` no `.env.example` (sem ele, `APP_NAME`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | vazio: sem traces. Com uma URL, exporta OTLP/HTTP (`/v1/traces` é acrescentado) |
 
 ## ClickUp
 
@@ -298,6 +317,7 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 | `src/services/simulation.rs` | Implementação simulada das interfaces |
 | `src/services/reports.rs` | Relatório da manhã em Markdown e JSON |
 | `src/services/temporal.rs` | Conexão com o Temporal e registro do worker |
+| `src/services/telemetry.rs` | Traces: spans das etapas, raiz do ticket e da rodada, exportador OTLP |
 | `src/console/factory.rs` | Comandos `factory:*` |
 | `src/support/factory.rs` | Tipos trocados entre workflows e activities |
 
