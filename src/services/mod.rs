@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod clickup;
+pub mod dashboard;
 pub mod gates;
 pub mod ports;
 pub mod pull_requests;

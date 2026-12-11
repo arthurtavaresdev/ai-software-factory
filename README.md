@@ -100,6 +100,21 @@ O `systemd-inhibit` impede que a máquina suspenda enquanto o worker roda, mas a
 
 O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.
 
+## Painel
+
+```sh
+npm install && npm run build         # uma vez, e depois de mudar o frontend (ou npm run dev:vite)
+cargo run                            # http://127.0.0.1:8000
+```
+
+O painel mostra as rodadas, o ticket e a etapa em andamento, qual agente está trabalhando, o uso de cada perfil (execuções, limites atingidos, tokens, custo e tempo, além dos cooldowns ativos), as PRs abertas pela fábrica, os achados da revisão e o transcript de cada etapa de agente, com o prompt enviado e o stderr. As páginas de rodada, de ticket e de transcript se atualizam sozinhas enquanto há algo em andamento.
+
+- **Rodada em andamento:** lida por query no Temporal. Precisa do `factory:worker` de pé.
+- **Rodada encerrada:** lida do `report.json` em `FACTORY_ARTIFACTS_PATH`. Se o arquivo não estiver ali, o resultado do workflow é lido do histórico do Temporal, sem precisar do worker.
+- **Transcripts:** lidos de `FACTORY_ARTIFACTS_PATH/runs/<run-id>/transcripts/`. O painel só abre arquivos dentro do diretório da própria rodada.
+
+**O painel não tem login.** Ele mostra código, diffs e saídas de comando do repositório-alvo, então escuta só em `127.0.0.1` (o padrão do `laravel serve`). Não defina `SERVER_HOST=0.0.0.0` nem o exponha por proxy. Ele não usa banco: com `SESSION_DRIVER=cookie` e `CACHE_STORE=memory` (o padrão do `.env.example`), a web sobe sem o Postgres. O `APP_KEY` precisa estar preenchido (`laravel key:generate`), porque a sessão em cookie é cifrada.
+
 ## Configuração
 
 | Variável | Padrão |
@@ -299,6 +314,8 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 | `src/services/reports.rs` | Relatório da manhã em Markdown e JSON |
 | `src/services/temporal.rs` | Conexão com o Temporal e registro do worker |
 | `src/console/factory.rs` | Comandos `factory:*` |
+| `src/services/dashboard.rs` | Leitura das rodadas para o painel e o `factory:status`: queries no Temporal e `report.json` |
+| `src/http/handlers/dashboard.rs`, `resources/js/pages/Dashboard/` | Painel em Inertia + React |
 | `src/support/factory.rs` | Tipos trocados entre workflows e activities |
 
 ## Testes
@@ -307,4 +324,4 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 cargo test
 ```
 
-`tests/factory_workflows.rs` sobe um servidor Temporal local por teste (o SDK baixa o binário na primeira execução) e roda os workflows com portas falsas. `tests/planning.rs` cobre as regras de planejamento, inclusive as da pilha. `tests/worktrees.rs` cria repositórios git temporários para validar os worktrees.
+`tests/dashboard.rs` monta um diretório de artifacts temporário e testa as páginas do painel, inclusive a recusa de transcripts fora da rodada; o frontend é checado com `npm run types:check` e `npm run check`. `tests/factory_workflows.rs` sobe um servidor Temporal local por teste (o SDK baixa o binário na primeira execução) e roda os workflows com portas falsas. `tests/planning.rs` cobre as regras de planejamento, inclusive as da pilha. `tests/worktrees.rs` cria repositórios git temporários para validar os worktrees.
