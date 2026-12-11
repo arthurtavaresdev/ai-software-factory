@@ -193,11 +193,14 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/config/factory.rs` | Configuração lida do `.env` (`FACTORY_*`, `TEMPORAL_*`, `CLICKUP_*`) |
 | `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env`), `factory:run` (inicia o workflow), `factory:status` (queries) e `factory:report` (espera o resultado) |
 | `src/console/signing.rs` | `factory:unlock`, `factory:signing-check` |
+| `src/services/dashboard.rs` | Leitura das rodadas para o painel e o `factory:status`: queries no Temporal para as rodadas em andamento, `report.json` (ou o resultado do workflow) para as encerradas, e validação do caminho dos transcripts |
+| `src/http/handlers/dashboard.rs`, `src/routes/web.rs` | Rotas e handlers do painel |
+| `resources/js/pages/Dashboard/` | Páginas do painel (`Runs`, `Run`, `Ticket`, `Transcript`) em React, com `usePoll` |
 | `policies/default.json` | Perfis de agente, status e etiquetas do tracker, limite de correções e esperas |
 | `policies/gates.json` | Checks dos gates e toolchain montado no sandbox |
 | `tickets/simulation.json` | Backlog da simulação |
 
-`src/http`, `src/models`, `resources/` e `database/` ainda são o esqueleto do template do Laravel for Rust. A fábrica não usa nenhum deles hoje.
+`src/models` e `database/` ainda são o esqueleto do template do Laravel for Rust. A fábrica não usa nenhum deles hoje: o painel não tem banco nem login.
 
 ## Comandos
 
@@ -245,6 +248,7 @@ Esta é a parte que não pode regredir:
 - **Escrita no tracker real** só acontece com `FACTORY_CLICKUP_WRITES=true`. Testes e desenvolvimento usam a simulação ou o dry-run.
 - **Nunca imprima, registre ou copie tokens e senhas:** `CLICKUP_TOKEN`, a senha da chave e o conteúdo do `.env`.
 - **A fábrica nunca faz merge e nunca escreve na branch base.** Ela trabalha só em branches `auto/<ticket>`, cada uma num `git worktree` fora do checkout principal.
+- **O painel é só local e só leitura.** Ele não tem login, escuta em `127.0.0.1` e nunca dispara nada no Temporal. Um caminho de transcript vem do estado do workflow e só é aberto por `dashboard::transcript_path`, que exige um caminho relativo, sem `..`, que resolva (seguindo links) para dentro de `runs/<run-id>/`. Não exponha o painel em outra interface sem antes colocar autenticação.
 - **Caminhos vindos da configuração precisam ser absolutos** antes de entrar em git ou no sandbox, porque os comandos rodam dentro do worktree. Já houve bugs com `gpg.program` e com o diretório de baselines por causa disso.
 
 ## Testes

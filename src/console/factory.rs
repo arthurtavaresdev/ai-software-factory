@@ -5,14 +5,14 @@ use std::time::Duration;
 use laravel::console::{Console, command};
 use laravel::prelude::Dates;
 use temporalio_client::{
-    WorkflowGetResultOptions, WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions,
-    errors::WorkflowStartError,
+    WorkflowGetResultOptions, WorkflowIdReusePolicy, WorkflowStartOptions, errors::WorkflowStartError,
 };
 use temporalio_sdk::{Runtime, Worker};
 
 use crate::config::factory::{ClickUp as ClickUpConfig, Factory, Signing, Temporal};
 use crate::services::agents::CliAgents;
 use crate::services::clickup::ClickUp;
+use crate::services::dashboard::Dashboard;
 use crate::services::gates::{GateConfig, SandboxedGates};
 use crate::services::ports::{AgentRunner, ChangePublisher, QualityGates, WorkTracker, Workspaces};
 use crate::services::pull_requests::GitHubPublisher;
@@ -23,8 +23,7 @@ use crate::services::telemetry::{self, TracedReports};
 use crate::services::temporal;
 use crate::services::worktrees::GitWorktrees;
 use crate::support::factory::{RunPolicy, RunRequest, TicketStatus};
-use crate::workflows::night_run::ticket_workflow_id;
-use crate::workflows::{FactoryActivities, NightRunWorkflow, TicketWorkflow};
+use crate::workflows::{FactoryActivities, NightRunWorkflow};
 
 /// Run the Temporal worker that executes factory workflows and activities.
 #[command("factory:worker", long_running)]
@@ -244,14 +243,14 @@ pub async fn status(
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let config = laravel::config();
-    let temporal_config = config.section::<Temporal>();
-    let client = temporal::connect(temporal_config).await.map_err(failure)?;
+    let client = temporal::connect(config.section::<Temporal>()).await.map_err(failure)?;
+    let dashboard = Dashboard::new(
+        &config.section::<Factory>().artifacts_path,
+        Default::default(),
+        Some(client),
+    );
 
-    let progress = client
-        .get_workflow_handle::<NightRunWorkflow>(run_id.clone())
-        .query(NightRunWorkflow::progress, (), WorkflowQueryOptions::default())
-        .await
-        .map_err(failure)?;
+    let progress = dashboard.run_progress(&run_id).await.map_err(failure)?;
 
     console.line(format!("Rodada {}: {}", progress.run_id, progress.stage));
     for ticket in progress.tickets {
@@ -263,11 +262,7 @@ pub async fn status(
         );
 
         if ticket.status == Some(TicketStatus::InProgress) {
-            let detail = client
-                .get_workflow_handle::<TicketWorkflow>(ticket_workflow_id(&run_id, &ticket.task_id))
-                .query(TicketWorkflow::progress, (), WorkflowQueryOptions::default())
-                .await;
-            line += &match detail {
+            line += &match dashboard.ticket_progress(&run_id, &ticket.task_id).await {
                 Ok(d) => format!(
                     "  [{}{}]",
                     d.stage,
