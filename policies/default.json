@@ -1,38 +1,32 @@
 {
-  "agent_profiles": [
-    {
-      "name": "claude-work",
-      "provider": "claude",
-      "home": "~/.claude-work"
-    },
-    {
-      "name": "claude",
-      "provider": "claude",
-      "home": "~/.claude"
-    },
-    {
-      "name": "codex",
-      "provider": "codex",
-      "home": "~/.codex"
-    }
-  ],
-  "statuses": {
-    "ready_for_development": [
-      "ready for development"
+    "agent_profiles": [
+        {
+            "name": "claude-work",
+            "provider": "claude",
+            "home": "~/.claude-work"
+        },
+        {
+            "name": "claude",
+            "provider": "claude",
+            "home": "~/.claude"
+        },
+        {
+            "name": "codex",
+            "provider": "codex",
+            "home": "~/.codex"
+        }
     ],
-    "done": [
-      "ready for gmud",
-      "ready for deploy",
-      "complete"
-    ],
-    "in_development": "in development",
-    "ready_for_review": "ready for review",
-    "blocked": null,
-    "in_development_tag": "automacao-em-desenvolvimento",
-    "ready_for_review_tag": "automacao-pronto-para-revisao",
-    "blocked_tag": "automacao-bloqueado"
-  },
-  "max_corrections": 2,
-  "rate_limit_cooldown_secs": 3600,
-  "max_rate_limit_waits": 3
+    "statuses": {
+        "ready_for_development": ["ready for development"],
+        "done": ["ready for gmud", "ready for deploy", "complete"],
+        "in_development": "in development",
+        "ready_for_review": "ready for review",
+        "blocked": null,
+        "in_development_tag": "automacao-em-desenvolvimento",
+        "ready_for_review_tag": "automacao-pronto-para-revisao",
+        "blocked_tag": "automacao-bloqueado"
+    },
+    "max_corrections": 2,
+    "rate_limit_cooldown_secs": 3600,
+    "max_rate_limit_waits": 3
 }

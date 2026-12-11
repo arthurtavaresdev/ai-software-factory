@@ -38,6 +38,14 @@ jobs:
         steps:
             - uses: actions/checkout@v7
 
+            # protoc builds the Temporal SDK's protos; bubblewrap runs the sandboxed gate and agent
+            # tests, which need unprivileged user namespaces that Ubuntu's AppArmor restricts.
+            - name: Install system dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y protobuf-compiler bubblewrap
+                  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
             - uses: dtolnay/rust-toolchain@stable
               with:
                   components: rustfmt, clippy

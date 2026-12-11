@@ -1,26 +1,62 @@
 {
-  "tasks": [
-    { "id": "sim-epic", "custom_id": "SIM-1", "name": "Cadastro de convênios", "status": "to do", "parent_id": null,
-      "description": "Permitir que o backoffice cadastre convênios com empresas parceiras." },
-    { "id": "sim-db", "custom_id": "SIM-2", "name": "Estrutura do banco de convênios", "status": "to do", "parent_id": "sim-epic",
-      "description": "Criar tabela, configuração e migration.",
-      "acceptance_criteria": ["Migration aplica sem erro", "Filtro de tenant e soft delete aplicados"] },
-    { "id": "sim-register", "custom_id": "SIM-3", "name": "Endpoint de cadastro de convênio", "status": "to do", "parent_id": "sim-epic",
-      "description": "POST /agreements.",
-      "acceptance_criteria": ["Retorna 201 com o convênio criado", "Valida CNPJ"],
-      "depends_on": ["sim-db"] },
-    { "id": "sim-list", "custom_id": "SIM-4", "name": "Listagem paginada de convênios", "status": "to do", "parent_id": "sim-epic",
-      "description": "GET /agreements paginado.",
-      "acceptance_criteria": ["Retorna a página solicitada", "Respeita o tenant"] },
-    { "id": "sim-export", "custom_id": "SIM-5", "name": "Exportar convênios em CSV", "status": "to do", "parent_id": "sim-epic",
-      "description": "Sem detalhes ainda." },
-    { "id": "sim-audit", "custom_id": "SIM-6", "name": "Auditoria de alterações de convênio", "status": "to do", "parent_id": "sim-epic",
-      "description": "Registrar eventos de alteração.",
-      "acceptance_criteria": ["Publica evento agreement_updated"] }
-  ],
-  "scenarios": {
-    "sim-db": { "rate_limited_profiles": ["claude-work"], "quality_gate_failures": 1 },
-    "sim-list": { "review_rounds": 1 },
-    "sim-audit": { "quality_gate_failures": 5 }
-  }
+    "tasks": [
+        {
+            "id": "sim-epic",
+            "custom_id": "SIM-1",
+            "name": "Cadastro de convênios",
+            "status": "to do",
+            "parent_id": null,
+            "description": "Permitir que o backoffice cadastre convênios com empresas parceiras."
+        },
+        {
+            "id": "sim-db",
+            "custom_id": "SIM-2",
+            "name": "Estrutura do banco de convênios",
+            "status": "to do",
+            "parent_id": "sim-epic",
+            "description": "Criar tabela, configuração e migration.",
+            "acceptance_criteria": ["Migration aplica sem erro", "Filtro de tenant e soft delete aplicados"]
+        },
+        {
+            "id": "sim-register",
+            "custom_id": "SIM-3",
+            "name": "Endpoint de cadastro de convênio",
+            "status": "to do",
+            "parent_id": "sim-epic",
+            "description": "POST /agreements.",
+            "acceptance_criteria": ["Retorna 201 com o convênio criado", "Valida CNPJ"],
+            "depends_on": ["sim-db"]
+        },
+        {
+            "id": "sim-list",
+            "custom_id": "SIM-4",
+            "name": "Listagem paginada de convênios",
+            "status": "to do",
+            "parent_id": "sim-epic",
+            "description": "GET /agreements paginado.",
+            "acceptance_criteria": ["Retorna a página solicitada", "Respeita o tenant"]
+        },
+        {
+            "id": "sim-export",
+            "custom_id": "SIM-5",
+            "name": "Exportar convênios em CSV",
+            "status": "to do",
+            "parent_id": "sim-epic",
+            "description": "Sem detalhes ainda."
+        },
+        {
+            "id": "sim-audit",
+            "custom_id": "SIM-6",
+            "name": "Auditoria de alterações de convênio",
+            "status": "to do",
+            "parent_id": "sim-epic",
+            "description": "Registrar eventos de alteração.",
+            "acceptance_criteria": ["Publica evento agreement_updated"]
+        }
+    ],
+    "scenarios": {
+        "sim-db": { "rate_limited_profiles": ["claude-work"], "quality_gate_failures": 1 },
+        "sim-list": { "review_rounds": 1 },
+        "sim-audit": { "quality_gate_failures": 5 }
+    }
 }
