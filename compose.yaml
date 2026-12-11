@@ -1,24 +1,24 @@
 name: software-factory
 
 services:
-  temporal:
-    image: temporalio/temporal:1.10.2
-    container_name: software-factory-temporal
-    command:
-      - server
-      - start-dev
-      - --ip
-      - 0.0.0.0
-      - --db-filename
-      - /home/temporal/temporal.db
-      - --log-level
-      - warn
-    ports:
-      - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
-      - "127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8233"
-    volumes:
-      - temporal-data:/home/temporal
-    restart: unless-stopped
+    temporal:
+        image: temporalio/temporal:1.10.2
+        container_name: software-factory-temporal
+        command:
+            - server
+            - start-dev
+            - --ip
+            - 0.0.0.0
+            - --db-filename
+            - /home/temporal/temporal.db
+            - --log-level
+            - warn
+        ports:
+            - '127.0.0.1:${TEMPORAL_PORT:-7233}:7233'
+            - '127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8233'
+        volumes:
+            - temporal-data:/home/temporal
+        restart: unless-stopped
 
 volumes:
-  temporal-data:
+    temporal-data:
