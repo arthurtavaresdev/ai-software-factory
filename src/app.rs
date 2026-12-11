@@ -4,6 +4,7 @@ use laravel::{Application, inertia, model};
 use crate::http::middleware::{HandleInertiaRequests, example_middleware};
 use crate::models::User;
 use crate::routes;
+use crate::services::telemetry;
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -20,6 +21,17 @@ pub fn configure() -> ApplicationBuilder {
                 .api(routes::api::routes)
                 .channels(routes::channels::routes)
                 .health("/up");
+        })
+        .with_logging(|logging, config| {
+            // Without an endpoint nothing is registered and Laravel keeps its own default.
+            match telemetry::provider(&config.opentelemetry, &config.app.name) {
+                Ok(Some(provider)) => {
+                    telemetry::install(provider.clone());
+                    logging.tracer_provider(provider);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("OpenTelemetry desativado: {error}"),
+            }
         })
         .with_middleware(|middleware, _| {
             middleware.web(|web| {

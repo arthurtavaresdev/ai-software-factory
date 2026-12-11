@@ -20,5 +20,14 @@ services:
       - temporal-data:/home/temporal
     restart: unless-stopped
 
+  otel-lgtm:
+    image: ${OTEL_LGTM_IMAGE:-grafana/otel-lgtm:latest}
+    container_name: software-factory-otel-lgtm
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"
+    restart: unless-stopped
+
 volumes:
   temporal-data:

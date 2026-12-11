@@ -19,6 +19,7 @@ use crate::services::pull_requests::GitHubPublisher;
 use crate::services::reports::MarkdownReports;
 use crate::services::signing::SigningKey;
 use crate::services::simulation::Simulation;
+use crate::services::telemetry::{self, TracedReports};
 use crate::services::temporal;
 use crate::services::worktrees::GitWorktrees;
 use crate::support::factory::{RunPolicy, RunRequest, TicketStatus};
@@ -124,9 +125,12 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
         agents,
         gates,
         publisher,
-        reports: Arc::new(MarkdownReports {
-            directory: PathBuf::from(&factory.artifacts_path),
-        }),
+        reports: Arc::new(TracedReports::new(
+            Arc::new(MarkdownReports {
+                directory: PathBuf::from(&factory.artifacts_path),
+            }),
+            telemetry::tracer(),
+        )),
         context: laravel::context::Context::current(),
     };
 

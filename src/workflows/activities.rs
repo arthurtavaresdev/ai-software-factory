@@ -4,7 +4,10 @@ use laravel::context::Context;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
+use tracing::Instrument;
+
 use crate::services::ports::{AgentRunner, ChangePublisher, QualityGates, ReportWriter, WorkTracker, Workspaces};
+use crate::services::telemetry::{self, Traced};
 use crate::support::factory::{
     AgentOutcome, AgentRequest, GateReport, GateRequest, PublishRequest, PublishedChange, RunReport, TrackerUpdate,
     WorkItem, Workspace, WorkspaceRequest,
@@ -30,7 +33,8 @@ impl FactoryActivities {
         ctx: ActivityContext,
         task_refs: Vec<String>,
     ) -> Result<Vec<WorkItem>, ActivityError> {
-        self.within(&ctx, self.tracker.load_backlog(task_refs)).await
+        self.within(&ctx, telemetry::backlog_span(), self.tracker.load_backlog(task_refs))
+            .await
     }
 
     #[activity(name = "tracker.update")]
@@ -39,7 +43,8 @@ impl FactoryActivities {
         ctx: ActivityContext,
         update: TrackerUpdate,
     ) -> Result<(), ActivityError> {
-        self.within(&ctx, self.tracker.update(update)).await
+        self.within(&ctx, telemetry::tracker_span(&update), self.tracker.update(update))
+            .await
     }
 
     #[activity(name = "workspace.prepare")]
@@ -48,7 +53,12 @@ impl FactoryActivities {
         ctx: ActivityContext,
         request: WorkspaceRequest,
     ) -> Result<Workspace, ActivityError> {
-        self.within(&ctx, self.workspaces.prepare(request)).await
+        self.within(
+            &ctx,
+            telemetry::workspace_span(&request),
+            self.workspaces.prepare(request),
+        )
+        .await
     }
 
     #[activity(name = "agent.execute")]
@@ -57,7 +67,8 @@ impl FactoryActivities {
         ctx: ActivityContext,
         request: AgentRequest,
     ) -> Result<AgentOutcome, ActivityError> {
-        self.within(&ctx, self.agents.execute(request)).await
+        self.within(&ctx, telemetry::agent_span(&request), self.agents.execute(request))
+            .await
     }
 
     #[activity(name = "quality_gates.run")]
@@ -66,7 +77,8 @@ impl FactoryActivities {
         ctx: ActivityContext,
         request: GateRequest,
     ) -> Result<GateReport, ActivityError> {
-        self.within(&ctx, self.gates.run(request)).await
+        self.within(&ctx, telemetry::gates_span(&request), self.gates.run(request))
+            .await
     }
 
     #[activity(name = "change.publish")]
@@ -75,7 +87,8 @@ impl FactoryActivities {
         ctx: ActivityContext,
         request: PublishRequest,
     ) -> Result<PublishedChange, ActivityError> {
-        self.within(&ctx, self.publisher.publish(request)).await
+        self.within(&ctx, telemetry::publish_span(&request), self.publisher.publish(request))
+            .await
     }
 
     #[activity(name = "report.write")]
@@ -84,30 +97,44 @@ impl FactoryActivities {
         ctx: ActivityContext,
         report: RunReport,
     ) -> Result<String, ActivityError> {
-        self.within(&ctx, self.reports.write(report)).await
+        self.within(&ctx, telemetry::report_span(&report), self.reports.write(report))
+            .await
     }
 }
 
 impl FactoryActivities {
     /// Heartbeats while the work runs so a cancelled run reaches the worker, then drops the work: dropping
-    /// a running `Process` kills it, which takes the sandboxed agent or test run down with it.
-    async fn within<T, E, F>(&self, ctx: &ActivityContext, future: F) -> Result<T, ActivityError>
+    /// a running `Process` kills it, which takes the sandboxed agent or test run down with it. The work
+    /// runs inside `span`, which records the attempt and what the result says about the stage.
+    async fn within<T, E, F>(&self, ctx: &ActivityContext, span: tracing::Span, future: F) -> Result<T, ActivityError>
     where
         F: Future<Output = Result<T, E>>,
         ActivityError: From<E>,
+        T: Traced,
     {
+        span.record("factory.attempt", i64::from(ctx.info().attempt));
         let work = async {
             match &self.context {
                 Some(context) => context.clone().scope(future).await,
                 None => future.await,
             }
-        };
+        }
+        .instrument(span.clone());
         tokio::pin!(work);
         let mut beat = tokio::time::interval(HEARTBEAT_INTERVAL);
         loop {
             tokio::select! {
-                result = &mut work => return Ok(result?),
-                () = ctx.cancelled() => return Err(ActivityError::cancelled()),
+                result = &mut work => {
+                    match &result {
+                        Ok(value) => value.record(&span),
+                        Err(_) => telemetry::fail(&span, "a activity falhou; o erro completo está no log do worker"),
+                    }
+                    return Ok(result?);
+                }
+                () = ctx.cancelled() => {
+                    telemetry::fail(&span, "a activity foi cancelada");
+                    return Err(ActivityError::cancelled());
+                }
                 _ = beat.tick() => {
                     let _ = ctx.record_heartbeat(()).await;
                 }
