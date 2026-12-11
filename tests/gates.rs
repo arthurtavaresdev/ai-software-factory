@@ -59,6 +59,23 @@ async fn a_relative_baselines_path_still_finds_the_base_failures(_app: Applicati
 }
 
 #[laravel::test]
+async fn the_baseline_comes_from_the_repository_of_each_workspace(_app: Application) -> laravel::Result<()> {
+    let first = Repo::new("baseline-first", "First.Test");
+    let second = Repo::new("baseline-second", "Second.Test");
+    let gates = first.gates();
+    let first_workspace = first.branch_with_failures("First.Test");
+    let second_workspace = second.branch_with_failures("Second.Test");
+
+    let in_first = gates.run(request(&first_workspace, &first.base)).await.unwrap();
+    let in_second = gates.run(request(&second_workspace, &second.base)).await.unwrap();
+
+    assert!(in_first.passed, "{}", in_first.summary());
+    assert!(in_second.passed, "{}", in_second.summary());
+    assert!(in_second.checks[1].summary.contains("já falhavam na base"));
+    Ok(())
+}
+
+#[laravel::test]
 async fn a_new_failing_test_fails_the_gate_and_names_it(_app: Application) -> laravel::Result<()> {
     let repo = Repo::new("new-failure", "Known.Test");
     let workspace = repo.branch_with_failures("Known.Test\nNew.Test");
@@ -122,7 +139,6 @@ async fn checks_run_without_network(_app: Application) -> laravel::Result<()> {
                 tests: false,
             }],
         },
-        &repo.path,
         repo.root.join("baselines"),
     );
 
@@ -193,7 +209,6 @@ impl Repo {
                     },
                 ],
             },
-            &self.path,
             baselines,
         )
     }
@@ -254,7 +269,7 @@ async fn smoke_real_gates_on_a_clean_branch(_app: Application) -> laravel::Resul
     );
     let base = git(&repository, ["rev-parse", "HEAD"]);
 
-    let gates = SandboxedGates::load(Path::new("policies/gates.json"), &repository, root.join("baselines")).unwrap();
+    let gates = SandboxedGates::load(Path::new("policies/gates.json"), root.join("baselines")).unwrap();
     let report = gates.run(request(&workspace, &base)).await.unwrap();
 
     println!("{}", report.summary());

@@ -69,7 +69,6 @@ pub struct CheckConfig {
 /// network access or with anything from the host besides the worktree and the read-only package cache.
 pub struct SandboxedGates {
     config: GateConfig,
-    repository: PathBuf,
     baselines: PathBuf,
 }
 
@@ -79,16 +78,15 @@ struct Execution {
 }
 
 impl SandboxedGates {
-    pub fn new(config: GateConfig, repository: impl Into<PathBuf>, baselines: impl Into<PathBuf>) -> Self {
+    pub fn new(config: GateConfig, baselines: impl Into<PathBuf>) -> Self {
         Self {
             config,
-            repository: absolute(repository.into()),
             baselines: absolute(baselines.into()),
         }
     }
 
-    pub fn load(path: &Path, repository: impl Into<PathBuf>, baselines: impl Into<PathBuf>) -> anyhow::Result<Self> {
-        Ok(Self::new(GateConfig::read(path)?, repository, baselines))
+    pub fn load(path: &Path, baselines: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        Ok(Self::new(GateConfig::read(path)?, baselines))
     }
 
     async fn execute(&self, workspace: &Path, command: &[String]) -> Execution {
@@ -119,8 +117,9 @@ impl SandboxedGates {
         }
     }
 
-    /// Failing tests on the base commit, computed once per commit in a detached worktree.
-    async fn baseline(&self, commit: &str) -> anyhow::Result<BTreeSet<String>> {
+    /// Failing tests on the base commit, computed once per commit in a detached worktree of the
+    /// workspace's own repository, so each configured repository gets its own baseline.
+    async fn baseline(&self, workspace: &Path, commit: &str) -> anyhow::Result<BTreeSet<String>> {
         let cache = self.baselines.join(format!("{commit}.json"));
         if let Ok(cached) = std::fs::read_to_string(&cache) {
             return Ok(serde_json::from_str(&cached)?);
@@ -129,7 +128,7 @@ impl SandboxedGates {
         std::fs::create_dir_all(&self.baselines)?;
         let tree = self.baselines.join(commit);
         let tree_path = tree.display().to_string();
-        let repository = self.repository.display().to_string();
+        let repository = workspace.display().to_string();
         let git = |args: Vec<&str>| {
             let mut command = vec!["git", "-C", repository.as_str(), "-c", "core.hooksPath=/dev/null"];
             command.extend(args);
@@ -191,7 +190,7 @@ impl QualityGates for SandboxedGates {
             if !execution.success && check.tests {
                 let failing = failed_tests(&execution.output);
                 if !failing.is_empty() {
-                    let known = self.baseline(&request.workspace.base_commit).await?;
+                    let known = self.baseline(&workspace, &request.workspace.base_commit).await?;
                     self.judge_tests(&workspace, &check.command, &failing, &known, &mut gate)
                         .await;
                 }

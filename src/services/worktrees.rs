@@ -6,36 +6,72 @@ use laravel::process::Process;
 use laravel::time::ToSpan;
 
 use crate::services::ports::{PortResult, Workspaces};
+use crate::services::repositories::{self, Repository};
 use crate::support::factory::{Workspace, WorkspaceRequest};
 
-/// One git worktree per ticket, on its own branch, so agents never touch the main checkout.
+/// One git worktree per ticket, on its own branch, so agents never touch the main checkout. With more
+/// than one repository, the ticket's `repo:` tag picks the checkout, and the first one is the default.
 pub struct GitWorktrees {
-    repository: PathBuf,
+    checkouts: Vec<Checkout>,
     root: PathBuf,
+}
+
+struct Checkout {
+    name: String,
+    path: PathBuf,
     base_branch: String,
 }
 
 impl GitWorktrees {
     pub fn new(repository: impl AsRef<Path>, root: impl AsRef<Path>, base_branch: &str) -> anyhow::Result<Self> {
-        let repository = std::fs::canonicalize(repository.as_ref())
-            .with_context(|| format!("repositório {} não encontrado", repository.as_ref().display()))?;
-        std::fs::create_dir_all(root.as_ref())?;
-        let root = std::fs::canonicalize(root.as_ref())?;
-        if root.starts_with(&repository) {
-            bail!(
-                "a pasta de worktrees {} não pode ficar dentro do repositório {}",
-                root.display(),
-                repository.display()
-            );
-        }
-
-        Ok(Self {
-            repository,
-            root,
-            base_branch: base_branch.to_owned(),
-        })
+        Self::many(vec![Repository::new(repository.as_ref(), base_branch)?], root)
     }
 
+    pub fn many(repositories: Vec<Repository>, root: impl AsRef<Path>) -> anyhow::Result<Self> {
+        if repositories.is_empty() {
+            bail!("nenhum repositório configurado");
+        }
+        std::fs::create_dir_all(root.as_ref())?;
+        let root = std::fs::canonicalize(root.as_ref())?;
+
+        let mut checkouts = Vec::new();
+        for repository in repositories {
+            let path = std::fs::canonicalize(&repository.path)
+                .with_context(|| format!("repositório {} não encontrado", repository.path.display()))?;
+            if root.starts_with(&path) {
+                bail!(
+                    "a pasta de worktrees {} não pode ficar dentro do repositório {}",
+                    root.display(),
+                    path.display()
+                );
+            }
+            checkouts.push(Checkout {
+                name: repository.name,
+                path,
+                base_branch: repository.base_branch,
+            });
+        }
+
+        Ok(Self { checkouts, root })
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.checkouts.iter().map(|c| c.name.clone()).collect()
+    }
+
+    fn checkout_for(&self, request: &WorkspaceRequest) -> anyhow::Result<&Checkout> {
+        let names = self.names();
+        let name = request.ticket.repository_in(&names).unwrap_or_default();
+        self.checkouts.iter().find(|c| c.name == name).with_context(|| {
+            format!(
+                "O ticket pede o repositório {name}, que não está em FACTORY_REPOSITORY_PATH ({})",
+                names.join(", ")
+            )
+        })
+    }
+}
+
+impl Checkout {
     async fn checked_out_at(&self, branch: &str) -> anyhow::Result<Option<PathBuf>> {
         let listing = self.git(["worktree", "list", "--porcelain"]).await?;
         let mut path = None;
@@ -78,7 +114,7 @@ impl GitWorktrees {
         let mut command = vec![
             "git".to_owned(),
             "-C".to_owned(),
-            self.repository.display().to_string(),
+            self.path.display().to_string(),
             "-c".to_owned(),
             "core.hooksPath=/dev/null".to_owned(),
         ];
@@ -101,16 +137,23 @@ impl GitWorktrees {
 #[async_trait]
 impl Workspaces for GitWorktrees {
     async fn prepare(&self, request: WorkspaceRequest) -> PortResult<Workspace> {
+        let checkout = self.checkout_for(&request)?;
         let item = &request.ticket.item;
         let branch = item.branch_name();
-        let base_branch = request.base_branch.unwrap_or_else(|| self.base_branch.clone());
-        let Some(base_commit) = self.commit_of(&base_branch).await? else {
-            bail!("A branch base {base_branch} não existe no repositório");
+        let base_branch = request
+            .base_branch
+            .clone()
+            .unwrap_or_else(|| checkout.base_branch.clone());
+        let Some(base_commit) = checkout.commit_of(&base_branch).await? else {
+            bail!(
+                "A branch base {base_branch} não existe no repositório {}",
+                checkout.name
+            );
         };
 
-        self.git(["worktree", "prune"]).await?;
-        let path = match self.checked_out_at(&branch).await? {
-            Some(path) if path == self.repository => {
+        checkout.git(["worktree", "prune"]).await?;
+        let path = match checkout.checked_out_at(&branch).await? {
+            Some(path) if path == checkout.path => {
                 bail!(
                     "A branch {branch} está em uso no checkout principal de {}",
                     path.display()
@@ -120,10 +163,11 @@ impl Workspaces for GitWorktrees {
             None => {
                 let path = self.root.join(&request.run_id).join(branch.trim_start_matches("auto/"));
                 let target = path.display().to_string();
-                if self.commit_of(&format!("refs/heads/{branch}")).await?.is_some() {
-                    self.git(["worktree", "add", &target, &branch]).await?;
+                if checkout.commit_of(&format!("refs/heads/{branch}")).await?.is_some() {
+                    checkout.git(["worktree", "add", &target, &branch]).await?;
                 } else {
-                    self.git(["worktree", "add", "-b", &branch, &target, &base_commit])
+                    checkout
+                        .git(["worktree", "add", "-b", &branch, &target, &base_commit])
                         .await?;
                 }
                 path
@@ -137,4 +181,13 @@ impl Workspaces for GitWorktrees {
             base_commit,
         })
     }
+}
+
+/// The repositories of `FACTORY_REPOSITORY_PATH`, ready for the worker.
+pub fn from_config(value: Option<&str>, root: &str, default_base: &str) -> anyhow::Result<Option<GitWorktrees>> {
+    let repositories = repositories::parse(value, default_base)?;
+    if repositories.is_empty() {
+        return Ok(None);
+    }
+    GitWorktrees::many(repositories, root).map(Some)
 }

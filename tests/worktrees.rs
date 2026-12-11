@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use app::services::ports::Workspaces;
+use app::services::repositories;
 use app::services::worktrees::GitWorktrees;
 use app::support::factory::{TicketContext, WorkItem, WorkspaceRequest};
 use laravel::testing::prelude::*;
@@ -95,6 +96,94 @@ fn the_worktree_root_cannot_live_inside_the_repository() {
     assert!(result.is_err());
 }
 
+#[laravel::test]
+async fn the_repository_tag_picks_the_checkout_and_its_base_branch(_app: Application) -> laravel::Result<()> {
+    let sandbox = Sandbox::new("two-repos");
+    let other = sandbox.second_repository("financial", "develop");
+    let worktrees = GitWorktrees::many(
+        repositories::parse(
+            Some(&format!(
+                "{} ; {}@develop",
+                sandbox.repository.display(),
+                other.display()
+            )),
+            "main",
+        )
+        .unwrap(),
+        sandbox.root.join("worktrees"),
+    )
+    .unwrap();
+
+    let default = worktrees.prepare(request("run-1", "FEAT-1", None)).await.unwrap();
+    let tagged = worktrees
+        .prepare(tagged(request("run-1", "FEAT-2", None), "repo:financial"))
+        .await
+        .unwrap();
+
+    assert_eq!(worktrees.names(), ["repo", "financial"]);
+    assert_eq!(default.base_commit, sandbox.head("main"));
+    assert_eq!(tagged.base_branch, "develop");
+    assert_eq!(tagged.base_commit, git(&other, ["rev-parse", "develop"]));
+    assert!(Path::new(&tagged.path).join("financial.txt").exists());
+    assert!(!Path::new(&default.path).join("financial.txt").exists());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_ticket_tagged_with_an_unconfigured_repository_is_refused(_app: Application) -> laravel::Result<()> {
+    let sandbox = Sandbox::new("unknown-repo");
+
+    let result = sandbox
+        .worktrees()
+        .prepare(tagged(request("run-1", "FEAT-1", None), "repo:other"))
+        .await;
+
+    assert!(result.unwrap_err().to_string().contains("repositório other"));
+    Ok(())
+}
+
+#[laravel::test]
+fn the_repository_list_is_split_by_semicolons_and_names_come_from_the_folders() {
+    let parsed = repositories::parse(Some(" /a/Advance ;; /b/financial@release/1.0 ; "), "main").unwrap();
+
+    let summary: Vec<_> = parsed
+        .iter()
+        .map(|r| (r.name.as_str(), r.path.display().to_string(), r.base_branch.as_str()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("advance", "/a/Advance".to_owned(), "main"),
+            ("financial", "/b/financial".to_owned(), "release/1.0"),
+        ]
+    );
+    assert!(repositories::parse(None, "main").unwrap().is_empty());
+}
+
+#[laravel::test]
+fn two_repositories_with_the_same_folder_name_are_refused() {
+    let error = repositories::parse(Some("/a/api;/b/API"), "main").unwrap_err();
+
+    assert!(error.to_string().contains("dois repositórios com o nome api"));
+}
+
+#[laravel::test]
+fn the_worktree_root_cannot_live_inside_any_of_the_repositories() {
+    let sandbox = Sandbox::new("nested-second");
+    let other = sandbox.second_repository("financial", "main");
+
+    let result = GitWorktrees::many(
+        repositories::parse(
+            Some(&format!("{};{}", sandbox.repository.display(), other.display())),
+            "main",
+        )
+        .unwrap(),
+        other.join("worktrees"),
+    );
+
+    assert!(result.is_err());
+}
+
 struct Sandbox {
     root: PathBuf,
     repository: PathBuf,
@@ -114,6 +203,14 @@ impl Sandbox {
 
     fn worktrees(&self) -> GitWorktrees {
         GitWorktrees::new(&self.repository, self.root.join("worktrees"), "main").unwrap()
+    }
+
+    fn second_repository(&self, name: &str, branch: &str) -> PathBuf {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        git(&path, ["init", "-q", "-b", branch]);
+        commit(&path, &format!("{name}.txt"));
+        path
     }
 
     fn head(&self, reference: &str) -> String {
@@ -148,6 +245,11 @@ fn request(run_id: &str, display_id: &str, base: Option<&str>) -> WorkspaceReque
         },
         base_branch: base.map(ToOwned::to_owned),
     }
+}
+
+fn tagged(mut request: WorkspaceRequest, tag: &str) -> WorkspaceRequest {
+    request.ticket.item.tags.push(tag.to_owned());
+    request
 }
 
 fn commit(directory: &Path, file: &str) {

@@ -358,6 +358,7 @@ async fn a_night_run_executes_ready_tickets_and_reports_waiting_and_blocked_ones
                     task_refs: vec!["epic".to_owned()],
                     policy: policy(),
                     stacked: false,
+                    repositories: Vec::new(),
                 },
                 WorkflowStartOptions::new(queue, run_id).build(),
             )
@@ -436,6 +437,7 @@ async fn a_stacked_run_chains_branches_and_stops_at_the_first_ticket_that_does_n
                     task_refs: vec!["epic".to_owned()],
                     policy: policy(),
                     stacked: true,
+                    repositories: Vec::new(),
                 },
                 WorkflowStartOptions::new(queue, run_id).build(),
             )
@@ -487,6 +489,85 @@ async fn a_stacked_run_chains_branches_and_stops_at_the_first_ticket_that_does_n
             .unwrap()
             .starts_with("A sequência parou em s3")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_repository_has_its_own_stack_and_a_stop_in_one_does_not_stop_the_other() {
+    let mut fakes = Fakes::new().agent(|request, _| {
+        if request.task_id == "fi1" && request.role == AgentRole::Implement {
+            AgentOutcome {
+                status: AgentOutcomeStatus::Failed,
+                summary: "O código não está aqui".to_owned(),
+                ..Default::default()
+            }
+        } else {
+            completed(Vec::new())
+        }
+    });
+    let tagged = |id: &str, repository: &str| WorkItem {
+        tags: vec![format!("repo:{repository}")],
+        ..item(id, Some("epic"))
+    };
+    fakes.backlog = vec![
+        item("epic", None),
+        item("a1", Some("epic")),
+        tagged("fi1", "financial"),
+        item("a2", Some("epic")),
+        tagged("fi2", "financial"),
+        tagged("x1", "unknown"),
+        item("a3", Some("epic")),
+    ];
+    let fakes = Arc::new(fakes);
+    let run_id = format!("repos-{}", std::process::id());
+
+    let result: RunResult = execute(&fakes, |client, queue| async move {
+        client
+            .start_workflow(
+                NightRunWorkflow::run,
+                RunRequest {
+                    run_id: run_id.clone(),
+                    task_refs: vec!["epic".to_owned()],
+                    policy: policy(),
+                    stacked: true,
+                    repositories: vec!["advance".to_owned(), "financial".to_owned()],
+                },
+                WorkflowStartOptions::new(queue, run_id).build(),
+            )
+            .await
+            .unwrap()
+            .get_result(WorkflowGetResultOptions::default())
+            .await
+            .unwrap()
+    })
+    .await;
+
+    let bases: Vec<_> = fakes
+        .workspace_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.ticket.item.task_id.clone(), r.base_branch.clone()))
+        .collect();
+    assert_eq!(
+        bases,
+        [
+            ("a1".to_owned(), None),
+            ("fi1".to_owned(), None),
+            ("a2".to_owned(), Some("auto/a1".to_owned())),
+            ("a3".to_owned(), Some("auto/a2".to_owned())),
+        ]
+    );
+    assert_eq!(result.report.waiting.len(), 1);
+    assert_eq!(result.report.waiting[0].ticket.item.task_id, "fi2");
+    assert!(
+        result.report.waiting[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("A sequência parou em fi1")
+    );
+    assert_eq!(result.report.blocked.len(), 1);
+    assert_eq!(result.report.blocked[0].ticket.item.task_id, "x1");
 }
 
 async fn run_ticket(fakes: &Arc<Fakes>, request: TicketRequest) -> TicketOutcome {

@@ -160,8 +160,8 @@ O painel mostra as rodadas, o ticket e a etapa em andamento, qual agente está t
 | `FACTORY_CLICKUP_WRITES` | `false` |
 | `CLICKUP_TOKEN` | token pessoal (`pk_...`) |
 | `CLICKUP_API_URL` | `https://api.clickup.com/api/v2` |
-| `FACTORY_REPOSITORY_PATH` | vazio: workspaces simulados. Com um caminho, um `git worktree` por ticket |
-| `FACTORY_BASE_BRANCH` | `main` |
+| `FACTORY_REPOSITORY_PATH` | vazio: workspaces simulados. Com um ou mais caminhos separados por `;`, um `git worktree` por ticket no repositório do ticket (veja "Vários repositórios") |
+| `FACTORY_BASE_BRANCH` | `main`. Um repositório da lista pode trocar a sua com `caminho@branch` |
 | `FACTORY_WORKTREES_PATH` | `storage/app/factory/worktrees` (precisa ficar fora do repositório) |
 | `FACTORY_PULL_REQUESTS` | `false`. Com `true`, publica com commit assinado e abre a PR no GitHub |
 | `FACTORY_GH_PATH` | `gh` |
@@ -286,6 +286,23 @@ Sem `--stack`, todo ticket nasce de `FACTORY_BASE_BRANCH`. Com `--stack`, as sub
 - Um ticket já em `ready for review` vira a base do próximo, e um já em `done` é pulado.
 - O primeiro ticket que não chega à revisão (bloqueado, falho, sem critérios ou já em desenvolvimento) para a sequência. Os seguintes vão para "Aguardando dependências" com o motivo.
 - O comentário de revisão e o relatório mostram a branch e a base, para o PR apontar para a branch de baixo.
+- Com vários repositórios, cada um tem a sua sequência: um ticket só se empilha sobre o anterior do mesmo repositório, e uma parada num repositório não para os outros.
+
+## Vários repositórios
+
+`FACTORY_REPOSITORY_PATH` aceita uma lista separada por `;`:
+
+```
+FACTORY_REPOSITORY_PATH=/caminho/webapi-receivables-advance;/caminho/webapi-financial-instruments@develop
+```
+
+- O nome de cada repositório é o nome da pasta, em minúsculas (`webapi-financial-instruments`). Dois repositórios com o mesmo nome são recusados.
+- `@<branch>` troca a base daquele repositório. Sem ele, vale `FACTORY_BASE_BRANCH`.
+- O primeiro da lista é o padrão.
+- Um ticket escolhe o repositório pela etiqueta `repo:<nome>` no ClickUp. Sem etiqueta no ticket, vale a do pai mais próximo que tiver uma, então etiquetar o épico cobre as subtarefas. Sem etiqueta em nenhum nível, o ticket vai para o repositório padrão.
+- Uma etiqueta que não está na lista, ou duas etiquetas `repo:` no mesmo ticket, bloqueiam o ticket no planejamento, antes de qualquer agente rodar.
+- Os gates comparam os testes com a base do próprio repositório do ticket. Os checks de `policies/gates.json` são os mesmos para todos.
+- O `factory:run` manda a lista para a rodada, e o worker monta os worktrees com a dele. Os dois precisam ler o mesmo `.env`: reinicie o worker depois de mudar a lista.
 
 ## Agentes
 
@@ -350,7 +367,8 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 |---|---|
 | `src/workflows/` | `NightRunWorkflow`, `TicketWorkflow`, planejamento e activities do Temporal |
 | `src/services/ports.rs` | Interfaces de ClickUp, workspace, agentes, quality gates, publicação e relatório |
-| `src/services/worktrees.rs` | Um `git worktree` por ticket, com base configurável para a pilha |
+| `src/services/worktrees.rs` | Um `git worktree` por ticket, no repositório do ticket, com base configurável para a pilha |
+| `src/services/repositories.rs` | Leitura de `FACTORY_REPOSITORY_PATH` (lista separada por `;`, base opcional com `@`) |
 | `src/services/pull_requests.rs` | Commit assinado, push e PR no GitHub com o template do repositório |
 | `src/services/agents.rs` | Claude Code e Codex headless, prompts, leitura do resultado e do uso, transcript ao vivo |
 | `src/services/transcripts.rs` | Arquivos de transcript por etapa e leitura do stream do Claude e do Codex em entradas legíveis |

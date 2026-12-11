@@ -17,11 +17,12 @@ use crate::services::gates::{GateConfig, SandboxedGates};
 use crate::services::ports::{AgentRunner, ChangePublisher, QualityGates, WorkTracker, Workspaces};
 use crate::services::pull_requests::GitHubPublisher;
 use crate::services::reports::MarkdownReports;
+use crate::services::repositories;
 use crate::services::signing::SigningKey;
 use crate::services::simulation::Simulation;
 use crate::services::telemetry::{self, TracedReports};
 use crate::services::temporal;
-use crate::services::worktrees::GitWorktrees;
+use crate::services::worktrees::{self, GitWorktrees};
 use crate::support::factory::{RunPolicy, RunRequest, TicketStatus};
 use crate::workflows::{FactoryActivities, NightRunWorkflow};
 
@@ -55,11 +56,16 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
         "simulation" => simulation.clone(),
         other => return Err(laravel::Error::msg(format!("FACTORY_TRACKER inválido: {other}"))),
     };
-    let repository = factory.repository_path.as_deref().filter(|p| !p.trim().is_empty());
-    let workspaces: Arc<dyn Workspaces> = match repository {
-        Some(path) => {
-            Arc::new(GitWorktrees::new(path, &factory.worktrees_path, &factory.base_branch).map_err(failure)?)
-        }
+    let worktrees = worktrees::from_config(
+        factory.repository_path.as_deref(),
+        &factory.worktrees_path,
+        &factory.base_branch,
+    )
+    .map_err(failure)?;
+    let repository_names = worktrees.as_ref().map(GitWorktrees::names);
+    let repository = repository_names.as_ref();
+    let workspaces: Arc<dyn Workspaces> = match worktrees {
+        Some(worktrees) => Arc::new(worktrees),
         None => simulation.clone(),
     };
     let publisher: Arc<dyn ChangePublisher> = if factory.pull_requests {
@@ -102,10 +108,9 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
         other => return Err(laravel::Error::msg(format!("FACTORY_AGENTS inválido: {other}"))),
     };
     let gates: Arc<dyn QualityGates> = match (factory.gates.as_str(), repository) {
-        ("sandbox", Some(path)) => Arc::new(
+        ("sandbox", Some(_)) => Arc::new(
             SandboxedGates::load(
                 Path::new(&factory.gates_path),
-                path,
                 PathBuf::from(&factory.artifacts_path).join("gates"),
             )
             .map_err(failure)?,
@@ -149,8 +154,11 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
         } else {
             ""
         },
-        repository
-            .map(|path| format!("worktrees de {path} a partir de {}", factory.base_branch))
+        repositories::parse(factory.repository_path.as_deref(), &factory.base_branch)
+            .map_err(failure)?
+            .iter()
+            .map(|r| format!("worktrees de {} ({}) a partir de {}", r.name, r.path.display(), r.base_branch))
+            .reduce(|all, next| format!("{all}; {next}"))
             .unwrap_or_else(|| "simulação".to_owned()),
         if factory.pull_requests {
             "commit assinado e PR no GitHub"
@@ -195,11 +203,14 @@ pub async fn run(
 
     let policy: RunPolicy = serde_json::from_str(&std::fs::read_to_string(&factory.policy_path)?)?;
     let run_id = run_id.unwrap_or_else(|| format!("run-{}", laravel::now().format("%Y%m%d-%H%M%S")));
+    let repositories =
+        repositories::parse(factory.repository_path.as_deref(), &factory.base_branch).map_err(failure)?;
     let request = RunRequest {
         run_id: run_id.clone(),
         task_refs: tasks,
         policy,
         stacked: stack,
+        repositories: repositories::names(&repositories),
     };
 
     let client = temporal::connect(temporal_config).await.map_err(failure)?;

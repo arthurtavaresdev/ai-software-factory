@@ -10,7 +10,7 @@ fn ready_leaf_with_criteria_and_done_dependencies_is_ready() {
 
 #[laravel::test]
 fn parent_tasks_are_context_and_not_planned() {
-    let plan = planning::plan(&[item("epic"), item("leaf").child_of("epic")], &statuses());
+    let plan = planning::plan(&[item("epic"), item("leaf").child_of("epic")], &statuses(), &[]);
 
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0].ticket.item.task_id, "leaf");
@@ -78,11 +78,11 @@ fn in_a_stack_a_dependency_on_an_earlier_ticket_is_satisfied_by_the_branch_below
     let backlog = [item("a"), item("leaf").depends_on("A", "to do")];
 
     assert_eq!(
-        decision_of(&planning::plan(&backlog, &statuses())),
+        decision_of(&planning::plan(&backlog, &statuses(), &[])),
         PlanDecision::WaitingDependencies
     );
     assert_eq!(
-        decision_of(&planning::plan_stack(&backlog, &statuses())),
+        decision_of(&planning::plan_stack(&backlog, &statuses(), &[])),
         PlanDecision::Ready
     );
 }
@@ -91,7 +91,7 @@ fn in_a_stack_a_dependency_on_an_earlier_ticket_is_satisfied_by_the_branch_below
 fn in_a_stack_a_dependency_on_a_later_ticket_blocks() {
     let backlog = [item("leaf").depends_on("B", "to do"), item("b")];
 
-    let plan = planning::plan_stack(&backlog, &statuses());
+    let plan = planning::plan_stack(&backlog, &statuses(), &[]);
 
     assert_eq!(decision_of(&plan), PlanDecision::Blocked);
     assert!(plan[0].reason.as_deref().unwrap().contains("vem depois na sequência"));
@@ -103,7 +103,7 @@ fn in_a_stack_text_dependencies_are_covered_by_the_order() {
     leaf.dependency_notes = Some("Tickets 1, 2 e 3.".to_owned());
 
     assert_eq!(
-        decision_of(&planning::plan_stack(&[item("a"), leaf], &statuses())),
+        decision_of(&planning::plan_stack(&[item("a"), leaf], &statuses(), &[])),
         PlanDecision::Ready
     );
 }
@@ -113,7 +113,86 @@ fn in_a_stack_an_external_pending_dependency_still_waits() {
     let backlog = [item("a"), item("leaf").depends_on("Externa", "to do")];
 
     assert_eq!(
-        decision_of(&planning::plan_stack(&backlog, &statuses())),
+        decision_of(&planning::plan_stack(&backlog, &statuses(), &[])),
+        PlanDecision::WaitingDependencies
+    );
+}
+
+#[laravel::test]
+fn a_repository_tag_outside_the_configured_ones_blocks() {
+    let planned = planning::plan(&[item("leaf").tagged("repo:other")], &statuses(), &repositories()).remove(0);
+
+    assert_eq!(planned.decision, PlanDecision::Blocked);
+    assert!(planned.reason.unwrap().contains("repo:other"));
+}
+
+#[laravel::test]
+fn two_repository_tags_block() {
+    let leaf = item("leaf").tagged("repo:advance").tagged("repo:financial");
+
+    let planned = planning::plan(&[leaf], &statuses(), &repositories()).remove(0);
+
+    assert_eq!(planned.decision, PlanDecision::Blocked);
+    assert!(planned.reason.unwrap().contains("mais de uma etiqueta"));
+}
+
+#[laravel::test]
+fn without_configured_repositories_the_tag_is_not_checked() {
+    assert_eq!(
+        plan_leaf(&[item("leaf").tagged("repo:other")]).decision,
+        PlanDecision::Ready
+    );
+}
+
+#[laravel::test]
+fn a_subtask_takes_the_repository_of_the_nearest_tagged_ancestor() {
+    let backlog = [
+        item("epic").tagged("repo:advance"),
+        item("story").child_of("epic").tagged("Repo:Financial"),
+        item("leaf").child_of("story"),
+    ];
+
+    let plan = planning::plan(&backlog, &statuses(), &repositories());
+
+    assert_eq!(
+        plan[0].ticket.repository_in(&repositories()).as_deref(),
+        Some("financial")
+    );
+    assert_eq!(plan[0].decision, PlanDecision::Ready);
+}
+
+#[laravel::test]
+fn an_untagged_ticket_goes_to_the_first_repository() {
+    let plan = planning::plan(&[item("leaf")], &statuses(), &repositories());
+
+    assert_eq!(
+        plan[0].ticket.repository_in(&repositories()).as_deref(),
+        Some("advance")
+    );
+}
+
+#[laravel::test]
+fn in_a_stack_an_earlier_ticket_of_another_repository_does_not_satisfy_a_dependency() {
+    let backlog = [
+        item("a").tagged("repo:financial"),
+        item("leaf").depends_on("A", "to do"),
+    ];
+
+    assert_eq!(
+        decision_of(&planning::plan_stack(&backlog, &statuses(), &repositories())),
+        PlanDecision::WaitingDependencies
+    );
+}
+
+#[laravel::test]
+fn in_a_stack_a_later_ticket_of_another_repository_only_makes_the_dependency_wait() {
+    let backlog = [
+        item("leaf").depends_on("B", "to do"),
+        item("b").tagged("repo:financial"),
+    ];
+
+    assert_eq!(
+        decision_of(&planning::plan_stack(&backlog, &statuses(), &repositories())),
         PlanDecision::WaitingDependencies
     );
 }
@@ -127,12 +206,16 @@ fn branch_names_are_derived_from_the_ticket_id() {
     assert_eq!(ticket.branch_name(), "auto/feat-123");
 }
 
+fn repositories() -> Vec<String> {
+    vec!["advance".to_owned(), "financial".to_owned()]
+}
+
 fn decision_of(plan: &[PlannedItem]) -> PlanDecision {
     plan.iter().find(|p| p.ticket.item.task_id == "leaf").unwrap().decision
 }
 
 fn plan_leaf(items: &[WorkItem]) -> PlannedItem {
-    planning::plan(items, &statuses())
+    planning::plan(items, &statuses(), &[])
         .into_iter()
         .find(|p| p.ticket.item.task_id == "leaf")
         .unwrap()
@@ -172,6 +255,7 @@ trait WorkItemExt {
     fn depends_on(self, name: &str, status: &str) -> Self;
     fn with_status(self, status: &str) -> Self;
     fn without_criteria(self) -> Self;
+    fn tagged(self, tag: &str) -> Self;
 }
 
 impl WorkItemExt for WorkItem {
@@ -196,6 +280,11 @@ impl WorkItemExt for WorkItem {
 
     fn without_criteria(mut self) -> Self {
         self.acceptance_criteria.clear();
+        self
+    }
+
+    fn tagged(mut self, tag: &str) -> Self {
+        self.tags.push(tag.to_owned());
         self
     }
 }

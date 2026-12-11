@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{ChildWorkflowOptions, WorkflowContext, WorkflowContextView, WorkflowResult};
 
@@ -40,9 +42,9 @@ impl NightRunWorkflow {
             .await?;
 
         let plan = if request.stacked {
-            planning::plan_stack(&backlog, &request.policy.statuses)
+            planning::plan_stack(&backlog, &request.policy.statuses, &request.repositories)
         } else {
-            planning::plan(&backlog, &request.policy.statuses)
+            planning::plan(&backlog, &request.policy.statuses, &request.repositories)
         };
         ctx.state_mut(|s| {
             s.progress.stage = "executing".to_owned();
@@ -101,18 +103,22 @@ struct NightRun {
 }
 
 impl NightRun {
-    /// Walks the leaves in order, starting each branch from the previous one. The first ticket that
-    /// does not reach review stops the sequence, because everything above it would be built on
-    /// missing work.
+    /// Walks the leaves in order, starting each branch from the previous one of the same repository. The
+    /// first ticket of a repository that does not reach review stops that repository's sequence, because
+    /// everything above it there would be built on missing work. Other repositories go on.
     async fn run_stack(&mut self, plan: &[PlannedItem]) {
         let statuses = self.request.policy.statuses.clone();
-        let mut base: Option<String> = None;
-        let mut halt: Option<String> = None;
+        let mut bases: BTreeMap<String, String> = BTreeMap::new();
+        let mut halts: BTreeMap<String, String> = BTreeMap::new();
 
         for planned in plan {
             let item = &planned.ticket.item;
+            let repository = planned
+                .ticket
+                .repository_in(&self.request.repositories)
+                .unwrap_or_default();
 
-            if let Some(reason) = &halt {
+            if let Some(reason) = halts.get(&repository) {
                 if planned.decision == PlanDecision::Ready {
                     self.mark(&item.task_id, TicketStatus::Pending, "stack_stopped");
                     self.stopped.push(PlannedItem {
@@ -129,29 +135,42 @@ impl NightRun {
                 PlanDecision::AlreadyHandled
                     if matches(&item.status, std::slice::from_ref(&statuses.ready_for_review)) =>
                 {
-                    base = Some(item.branch_name());
+                    bases.insert(repository, item.branch_name());
                 }
                 PlanDecision::Ready => {
-                    let outcome = self.run_ticket(planned.ticket.clone(), base.clone()).await;
-                    if outcome.status == TicketStatus::ReadyForReview {
-                        base = outcome.branch.clone();
-                    } else {
-                        halt = Some(format!(
-                            "A sequência parou em {}: {}",
-                            item.display_id(),
-                            outcome.summary.lines().next().unwrap_or_default()
-                        ));
+                    let base = bases.get(&repository).cloned();
+                    let outcome = self.run_ticket(planned.ticket.clone(), base).await;
+                    match (outcome.status, outcome.branch.clone()) {
+                        (TicketStatus::ReadyForReview, Some(branch)) => {
+                            bases.insert(repository, branch);
+                        }
+                        (TicketStatus::ReadyForReview, None) => {
+                            bases.remove(&repository);
+                        }
+                        _ => {
+                            halts.insert(
+                                repository,
+                                format!(
+                                    "A sequência parou em {}: {}",
+                                    item.display_id(),
+                                    outcome.summary.lines().next().unwrap_or_default()
+                                ),
+                            );
+                        }
                     }
                 }
                 _ => {
-                    halt = Some(format!(
-                        "A sequência parou em {} ({})",
-                        item.display_id(),
-                        planned
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| format!("status {}", item.status))
-                    ));
+                    halts.insert(
+                        repository,
+                        format!(
+                            "A sequência parou em {} ({})",
+                            item.display_id(),
+                            planned
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| format!("status {}", item.status))
+                        ),
+                    );
                 }
             }
         }

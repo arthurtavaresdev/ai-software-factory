@@ -46,12 +46,46 @@ impl WorkItem {
             .collect();
         format!("auto/{}", slug.trim_matches('-'))
     }
+
+    /// The repositories named by `repo:<name>` tags, lowercased and in tag order.
+    pub fn repository_tags(&self) -> Vec<String> {
+        self.tags
+            .iter()
+            .filter_map(|tag| {
+                let (prefix, name) = tag.trim().split_at_checked(REPOSITORY_TAG_PREFIX.len())?;
+                let name = name.trim();
+                (prefix.eq_ignore_ascii_case(REPOSITORY_TAG_PREFIX) && !name.is_empty()).then(|| name.to_lowercase())
+            })
+            .collect()
+    }
 }
+
+pub const REPOSITORY_TAG_PREFIX: &str = "repo:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TicketContext {
     pub item: WorkItem,
     pub ancestors: Vec<WorkItem>,
+}
+
+impl TicketContext {
+    /// The `repo:` tags of the ticket, or else of its nearest ancestor that has any, so tagging the epic
+    /// covers every subtask.
+    pub fn requested_repositories(&self) -> Vec<String> {
+        std::iter::once(&self.item)
+            .chain(self.ancestors.iter().rev())
+            .map(WorkItem::repository_tags)
+            .find(|tags| !tags.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// The repository the ticket is developed in: the one it asks for, or else the first configured one.
+    pub fn repository_in(&self, repositories: &[String]) -> Option<String> {
+        self.requested_repositories()
+            .into_iter()
+            .next()
+            .or_else(|| repositories.first().cloned())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +124,9 @@ pub struct RunRequest {
     pub policy: RunPolicy,
     #[serde(default)]
     pub stacked: bool,
+    /// Names of the configured repositories, the default first. Empty when the workspaces are simulated.
+    #[serde(default)]
+    pub repositories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

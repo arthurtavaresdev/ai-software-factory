@@ -50,13 +50,14 @@ Arquivo: `src/workflows/night_run.rs`. ID do workflow: o `run-id` (um ID repetid
    | Decisão | Quando |
    |---|---|
    | `AlreadyHandled` | O status já é de desenvolvimento, revisão ou `done` |
-   | `Blocked` | O status não é de "pronta para desenvolvimento"; ou não há critérios de aceite; ou as dependências estão só no texto (fora da pilha); ou, na pilha, depende de um ticket posterior |
-   | `WaitingDependencies` | Alguma dependência não está `done` (na pilha, as de baixo contam como atendidas) |
+   | `Blocked` | O status não é de "pronta para desenvolvimento"; ou a etiqueta `repo:` pede um repositório fora da lista, ou há mais de uma; ou não há critérios de aceite; ou as dependências estão só no texto (fora da pilha); ou, na pilha, depende de um ticket posterior do mesmo repositório |
+   | `WaitingDependencies` | Alguma dependência não está `done` (na pilha, as de baixo no mesmo repositório contam como atendidas) |
    | `Ready` | Pode ser desenvolvido agora |
 
 3. **Executa** um `TicketWorkflow` filho por ticket `Ready`, **um de cada vez**.
    - Sem `--stack`, todos partem da branch base.
-   - Com `--stack`, cada um parte da branch do anterior. Um ticket já em revisão vira a base do próximo. O primeiro que não chega à revisão para a sequência, e os seguintes vão para "aguardando" com o motivo.
+   - Com `--stack`, cada um parte da branch do anterior do mesmo repositório. Um ticket já em revisão vira a base do próximo. O primeiro que não chega à revisão para a sequência daquele repositório, e os seguintes dele vão para "aguardando" com o motivo. Os outros repositórios seguem.
+   - O repositório de cada ticket vem da etiqueta `repo:<nome>` do ticket ou do pai mais próximo que tiver uma (`TicketContext::repository_in`), e o padrão é o primeiro de `RunRequest.repositories`, que o `factory:run` lê de `FACTORY_REPOSITORY_PATH`.
    - Os *cooldowns* dos agentes passam de um ticket para o seguinte. Um perfil que esgotou o limite no ticket 2 não é tentado de novo no ticket 3 antes da hora.
 4. **Escreve o relatório** pela activity `report.write`, em Markdown e JSON. O Markdown é montado só a partir do `RunReport` (`reports::render`, código puro): achados completos de cada ticket, histórico de etapas dos bloqueados e uso por perfil somado dos `steps`. Um dado que não está no `RunReport` não entra no relatório.
 
@@ -182,6 +183,7 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/workflows/planning.rs` | Regras puras de prontidão, dependências e pilha |
 | `src/workflows/activities.rs` | Activities e `within` |
 | `src/services/ports.rs` | Portas: `WorkTracker`, `Workspaces`, `AgentRunner`, `QualityGates`, `ChangePublisher`, `ReportWriter` |
+| `src/services/repositories.rs` | Leitura de `FACTORY_REPOSITORY_PATH`: lista separada por `;`, nome pela pasta, base opcional com `@` |
 | `src/services/simulation.rs` | Implementação simulada de todas as portas, usada por padrão e nos testes |
 | `src/services/{clickup,worktrees,agents,gates,pull_requests,reports}.rs` | Implementações reais das portas |
 | `src/services/sandbox.rs` | Montagem do `bwrap` para agentes e gates |
