@@ -51,6 +51,11 @@ export default function Runs({ temporal_available, runs, active, usage, pull_req
                                         há {elapsed(work.since, null)}
                                     </span>
                                 )}
+                                {work.temporal_url && (
+                                    <span className="text-sm">
+                                        <External href={work.temporal_url}>Temporal</External>
+                                    </span>
+                                )}
                             </li>
                         ))}
                     </ul>
@@ -73,6 +78,7 @@ export default function Runs({ temporal_available, runs, active, usage, pull_req
                                     <th className="px-5 py-2 font-medium">Início</th>
                                     <th className="px-5 py-2 font-medium">Duração</th>
                                     <th className="px-5 py-2 font-medium">Tickets</th>
+                                    <th className="px-5 py-2 font-medium">Temporal</th>
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
@@ -116,6 +122,13 @@ export default function Runs({ temporal_available, runs, active, usage, pull_req
                                                     <Badge>{run.counts.waiting} aguardando</Badge>
                                                 )}
                                             </div>
+                                        </td>
+                                        <td className="px-5 py-2">
+                                            {run.temporal_url ? (
+                                                <External href={run.temporal_url}>Abrir</External>
+                                            ) : (
+                                                <span className="text-zinc-400">-</span>
+                                            )}
                                         </td>
                                     </tr>
                                 ))}

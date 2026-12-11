@@ -139,6 +139,7 @@ O painel mostra as rodadas, o ticket e a etapa em andamento, qual agente está t
 
 - **Rodada em andamento:** lida por query no Temporal. Precisa do `factory:worker` de pé.
 - **Rodada encerrada:** lida do `report.json` em `FACTORY_ARTIFACTS_PATH`. Se o arquivo não estiver ali, o resultado do workflow é lido do histórico do Temporal, sem precisar do worker.
+- **Temporal:** cada rodada, e cada ticket que chegou a rodar, tem um link para o seu workflow na UI do Temporal, montado a partir de `TEMPORAL_UI_URL` e `TEMPORAL_NAMESPACE`.
 - **Transcripts:** lidos de `FACTORY_ARTIFACTS_PATH/runs/<run-id>/transcripts/`. O painel só abre arquivos dentro do diretório da própria rodada.
 
 **O painel não tem login.** Ele mostra código, diffs e saídas de comando do repositório-alvo, então escuta só em `127.0.0.1` (o padrão do `laravel serve`). Não defina `SERVER_HOST=0.0.0.0` nem o exponha por proxy. Ele não usa banco: com `SESSION_DRIVER=cookie` e `CACHE_STORE=memory` (o padrão do `.env.example`), a web sobe sem o Postgres. O `APP_KEY` precisa estar preenchido (`laravel key:generate`), porque a sessão em cookie é cifrada.

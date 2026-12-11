@@ -18,6 +18,7 @@ export interface RunSummary {
     started_at: number | null;
     finished_at: number | null;
     counts: Counts;
+    temporal_url: string | null;
 }
 
 export interface ReviewFinding {
@@ -63,6 +64,7 @@ export interface TicketCard {
     summary: string | null;
     findings: number;
     blocking_findings: number;
+    temporal_url: string | null;
 }
 
 export interface PlannedCard {
@@ -100,6 +102,7 @@ export interface ActiveWork {
     stage: string;
     agent: string | null;
     since: number | null;
+    temporal_url: string | null;
 }
 
 export interface PullRequestCard {

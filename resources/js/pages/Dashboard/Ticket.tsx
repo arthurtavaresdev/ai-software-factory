@@ -28,6 +28,7 @@ interface Props {
     finished_at: number | null;
     steps: TicketStep[];
     findings: ReviewFinding[];
+    temporal_url: string | null;
 }
 
 export default function Ticket(props: Props) {
@@ -53,6 +54,7 @@ export default function Ticket(props: Props) {
                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
                     {props.url && <External href={props.url}>Tarefa no tracker</External>}
                     {props.change_url && <External href={props.change_url}>Pull request</External>}
+                    {props.temporal_url && <External href={props.temporal_url}>Workflow no Temporal</External>}
                     {props.branch && (
                         <span className="text-zinc-500 dark:text-zinc-400">
                             {props.branch}

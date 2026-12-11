@@ -49,6 +49,7 @@ pub struct RunSummary {
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
     pub counts: Counts,
+    pub temporal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,6 +67,7 @@ pub struct TicketCard {
     pub summary: Option<String>,
     pub findings: usize,
     pub blocking_findings: usize,
+    pub temporal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +118,7 @@ pub struct TicketView {
     pub finished_at: Option<u64>,
     pub steps: Vec<TicketStep>,
     pub findings: Vec<ReviewFinding>,
+    pub temporal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +161,7 @@ pub struct ActiveWork {
     pub stage: String,
     pub agent: Option<String>,
     pub since: Option<u64>,
+    pub temporal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,6 +192,7 @@ pub struct Dashboard {
     artifacts: PathBuf,
     providers: BTreeMap<String, String>,
     client: Option<Client>,
+    temporal_ui: Option<String>,
 }
 
 struct LiveRun {
@@ -201,6 +206,27 @@ impl Dashboard {
             artifacts: artifacts.into(),
             providers,
             client,
+            temporal_ui: None,
+        }
+    }
+
+    /// Links each run and ticket to its workflow in the Temporal UI, under `ui_url` and `namespace`.
+    pub fn with_temporal_ui(mut self, ui_url: &str, namespace: &str) -> Self {
+        self.temporal_ui = Some(format!("{}/namespaces/{namespace}", ui_url.trim_end_matches('/')));
+        self
+    }
+
+    fn workflow_url(&self, workflow_id: &str) -> Option<String> {
+        self.temporal_ui
+            .as_ref()
+            .map(|base| format!("{base}/workflows/{workflow_id}"))
+    }
+
+    /// A ticket that never started has no workflow of its own to link to.
+    fn ticket_url(&self, run_id: &str, task_id: &str, status: Option<TicketStatus>) -> Option<String> {
+        match status {
+            None | Some(TicketStatus::Pending) => None,
+            Some(_) => self.workflow_url(&ticket_workflow_id(run_id, task_id)),
         }
     }
 
@@ -210,8 +236,9 @@ impl Dashboard {
         let config = laravel::config();
         let factory = config.section::<crate::config::factory::Factory>();
         let providers = read_providers(Path::new(&factory.policy_path));
-        let client = connect(config.section::<Temporal>()).await;
-        Self::new(&factory.artifacts_path, providers, client)
+        let temporal = config.section::<Temporal>();
+        let client = connect(temporal).await;
+        Self::new(&factory.artifacts_path, providers, client).with_temporal_ui(&temporal.ui_url, &temporal.namespace)
     }
 
     pub fn temporal_available(&self) -> bool {
@@ -241,7 +268,10 @@ impl Dashboard {
     }
 
     pub async fn overview(&self) -> Overview {
-        let runs = self.runs().await;
+        let mut runs = self.runs().await;
+        for run in &mut runs {
+            run.temporal_url = self.workflow_url(&run.run_id);
+        }
         let mut active = Vec::new();
         let mut steps: Vec<TicketStep> = Vec::new();
         let mut pull_requests = Vec::new();
@@ -279,6 +309,7 @@ impl Dashboard {
                                 .rev()
                                 .find(|s| s.status == StepStatus::Running)
                                 .map(|s| s.started_at),
+                            temporal_url: self.ticket_url(&run.run_id, &ticket.task_id, ticket.status),
                         });
                     }
                     if ticket.status == Some(TicketStatus::ReadyForReview)
@@ -313,6 +344,15 @@ impl Dashboard {
     }
 
     pub async fn run(&self, run_id: &str) -> Option<RunView> {
+        let mut view = self.run_view(run_id).await?;
+        view.run.temporal_url = self.workflow_url(run_id);
+        for ticket in &mut view.tickets {
+            ticket.temporal_url = self.ticket_url(run_id, &ticket.task_id, ticket.status);
+        }
+        Some(view)
+    }
+
+    async fn run_view(&self, run_id: &str) -> Option<RunView> {
         if !is_safe_segment(run_id) {
             return None;
         }
@@ -364,6 +404,7 @@ impl Dashboard {
                 started_at: execution.start_time().map(epoch),
                 finished_at: execution.close_time().map(epoch),
                 counts: Counts::default(),
+                temporal_url: None,
             },
             live: status == "running",
             tickets: Vec::new(),
@@ -376,6 +417,12 @@ impl Dashboard {
     }
 
     pub async fn ticket(&self, run_id: &str, task_id: &str) -> Option<TicketView> {
+        let mut view = self.ticket_view(run_id, task_id).await?;
+        view.temporal_url = self.ticket_url(run_id, task_id, view.status);
+        Some(view)
+    }
+
+    async fn ticket_view(&self, run_id: &str, task_id: &str) -> Option<TicketView> {
         if !is_safe_segment(run_id) || !is_safe_segment(task_id) {
             return None;
         }
@@ -467,6 +514,7 @@ impl Dashboard {
                     started_at,
                     finished_at,
                     counts: Counts::default(),
+                    temporal_url: None,
                 });
                 entry.status = status.to_owned();
                 entry.started_at = entry.started_at.or(started_at);
@@ -720,6 +768,7 @@ fn summary_from_report(report: &RunReport) -> RunSummary {
         started_at: Some(report.started_at),
         finished_at: Some(report.finished_at),
         counts,
+        temporal_url: None,
     }
 }
 
@@ -735,6 +784,7 @@ fn summary_from_progress(progress: &RunProgress, status: &str) -> RunSummary {
         started_at: (progress.started_at > 0).then_some(progress.started_at),
         finished_at: None,
         counts,
+        temporal_url: None,
     }
 }
 
@@ -763,6 +813,7 @@ fn card_from_outcome(outcome: &TicketOutcome) -> TicketCard {
         summary: Some(outcome.summary.clone()),
         findings: outcome.findings.len(),
         blocking_findings: outcome.findings.iter().filter(|f| f.is_blocking()).count(),
+        temporal_url: None,
     }
 }
 
@@ -782,6 +833,7 @@ fn card_from_progress(progress: &TicketProgress) -> TicketCard {
         summary: None,
         findings: findings.len(),
         blocking_findings: findings.iter().filter(|f| f.is_blocking()).count(),
+        temporal_url: None,
     }
 }
 
@@ -817,6 +869,7 @@ fn view_from_outcome(run_id: &str, outcome: &TicketOutcome) -> TicketView {
         finished_at: (outcome.finished_at > 0).then_some(outcome.finished_at),
         steps: outcome.steps.clone(),
         findings: outcome.findings.clone(),
+        temporal_url: None,
     }
 }
 
@@ -842,6 +895,7 @@ fn view_from_planned(run_id: &str, planned: &PlannedItem) -> TicketView {
         finished_at: None,
         steps: Vec::new(),
         findings: Vec::new(),
+        temporal_url: None,
     }
 }
 
@@ -866,6 +920,7 @@ fn view_from_progress(run_id: &str, progress: &TicketProgress) -> TicketView {
         finished_at: None,
         steps: progress.steps.clone(),
         findings: latest_findings(&progress.steps),
+        temporal_url: None,
     }
 }
 

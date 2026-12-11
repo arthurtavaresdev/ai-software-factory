@@ -97,6 +97,37 @@ async fn the_runs_page_lists_finished_runs_from_their_reports(app: Application) 
         .equals("usage.0.output_tokens", 300);
 }
 
+fn temporal_ui_app() -> Application {
+    app::testing::configure()
+        .with_env("FACTORY_ARTIFACTS_PATH", fixture("temporal-ui").display().to_string())
+        .with_env("FACTORY_POLICY_PATH", "policies/default.json")
+        .with_env("TEMPORAL_ADDRESS", "http://127.0.0.1:1")
+        .with_env("TEMPORAL_UI_URL", "http://temporal.test/")
+        .with_env("TEMPORAL_NAMESPACE", "fabrica")
+        .create()
+}
+
+#[laravel::test(app = temporal_ui_app)]
+async fn runs_and_the_tickets_that_ran_link_to_their_workflows_in_the_temporal_ui(app: Application) {
+    let run = "http://temporal.test/namespaces/fabrica/workflows/run-1";
+    let ticket = "http://temporal.test/namespaces/fabrica/workflows/run-1-ticket-t1";
+
+    app.get("/").await.assert_inertia().equals("runs.0.temporal_url", run);
+    app.get("/runs/run-1")
+        .await
+        .assert_inertia()
+        .equals("run.temporal_url", run)
+        .equals("tickets.0.temporal_url", ticket);
+    app.get("/runs/run-1/tickets/t1")
+        .await
+        .assert_inertia()
+        .equals("temporal_url", ticket);
+    app.get("/runs/run-1/tickets/t2")
+        .await
+        .assert_inertia()
+        .equals("temporal_url", serde_json::Value::Null);
+}
+
 #[laravel::test(app = empty_app)]
 async fn the_runs_page_works_without_any_run(app: Application) {
     app.get("/")

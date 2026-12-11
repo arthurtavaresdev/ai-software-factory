@@ -27,6 +27,11 @@ export default function Run({ run, live, tickets, waiting, blocked, cooldowns, r
                 <h1 className="text-lg font-semibold">{run.run_id}</h1>
                 <RunStatusBadge status={run.status} />
                 <span className="text-sm text-zinc-500 dark:text-zinc-400">{stageLabel(run.stage)}</span>
+                {run.temporal_url && (
+                    <span className="text-sm">
+                        <External href={run.temporal_url}>Abrir no Temporal</External>
+                    </span>
+                )}
             </div>
 
             {notice && (
@@ -86,6 +91,7 @@ export default function Run({ run, live, tickets, waiting, blocked, cooldowns, r
                                     )}
                                     {ticket.change_url && <External href={ticket.change_url}>Pull request</External>}
                                     {ticket.url && <External href={ticket.url}>Tarefa</External>}
+                                    {ticket.temporal_url && <External href={ticket.temporal_url}>Temporal</External>}
                                 </div>
                                 {ticket.test_summary && (
                                     <p className="text-xs text-zinc-600 dark:text-zinc-400">
