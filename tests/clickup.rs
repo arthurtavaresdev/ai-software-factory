@@ -213,6 +213,7 @@ fn update() -> TrackerUpdate {
         add_tag: Some("auto-review".to_owned()),
         remove_tags: vec!["auto-dev".to_owned(), "auto-blocked".to_owned()],
         comment: "Mudança pronta".to_owned(),
+        run_id: None,
     }
 }
 

@@ -28,6 +28,7 @@ impl NightRunWorkflow {
         ctx.state_mut(|s| {
             s.progress.run_id = run_id.clone();
             s.progress.stage = "loading_backlog".to_owned();
+            s.progress.started_at = started_at;
         });
 
         let backlog = ctx
@@ -193,9 +194,15 @@ impl NightRun {
             cooldowns: self.cooldowns.clone(),
             branch: None,
             base_branch,
+            steps: Vec::new(),
+            findings: Vec::new(),
+            started_at: 0,
+            finished_at: epoch_secs(self.ctx.workflow_time()),
         });
 
         self.cooldowns = outcome.cooldowns.clone();
+        let cooldowns = self.cooldowns.clone();
+        self.ctx.state_mut(|s| s.progress.cooldowns = cooldowns);
         self.mark(&item.task_id, outcome.status, "done");
         self.outcomes.push(outcome.clone());
         outcome
@@ -223,5 +230,6 @@ fn queued(ticket: &TicketContext) -> TicketProgress {
         status: Some(TicketStatus::Pending),
         stage: "queued".to_owned(),
         agent: None,
+        ..Default::default()
     }
 }

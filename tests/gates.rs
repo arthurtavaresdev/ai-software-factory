@@ -214,6 +214,7 @@ fn request(workspace: &Path, base: &str) -> GateRequest {
             base_branch: "main".to_owned(),
             base_commit: base.to_owned(),
         },
+        run_id: None,
     }
 }
 

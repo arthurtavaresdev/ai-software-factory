@@ -8,8 +8,8 @@ use app::services::temporal::worker_options;
 use app::support::factory::{
     AgentOutcome, AgentOutcomeStatus, AgentProfile, AgentRequest, AgentRole, Cooldowns, DependencyRef, GateCheck,
     GateReport, GateRequest, PublishRequest, PublishedChange, ReviewFinding, RunPolicy, RunReport, RunRequest,
-    RunResult, TicketContext, TicketOutcome, TicketRequest, TicketStatus, TrackerStatuses, TrackerUpdate, WorkItem,
-    Workspace, WorkspaceRequest,
+    RunResult, StepKind, StepStatus, TicketContext, TicketOutcome, TicketRequest, TicketStatus, TrackerStatuses,
+    TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
 };
 use app::workflows::{FactoryActivities, NightRunWorkflow, TicketWorkflow};
 use async_trait::async_trait;
@@ -201,6 +201,67 @@ async fn blocking_review_findings_are_fixed_before_publishing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_agent_gate_and_publication_run_is_recorded_as_a_step() {
+    let fakes = Arc::new(Fakes::new().agent(|request, _| {
+        if request.profile.name == "claude-work" && request.role == AgentRole::Implement {
+            rate_limited()
+        } else {
+            completed(Vec::new())
+        }
+    }));
+
+    let outcome = run_ticket(&fakes, ticket_request(policy(), Cooldowns::new())).await;
+
+    let steps: Vec<_> = outcome
+        .steps
+        .iter()
+        .map(|s| (s.kind, s.profile.clone(), s.status))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (
+                StepKind::Implement,
+                Some("claude-work".to_owned()),
+                StepStatus::RateLimited
+            ),
+            (StepKind::Implement, Some("claude".to_owned()), StepStatus::Completed),
+            (StepKind::QualityGates, None, StepStatus::Completed),
+            (StepKind::Review, Some("claude".to_owned()), StepStatus::Completed),
+            (StepKind::Publish, None, StepStatus::Completed),
+        ]
+    );
+    assert!(outcome.steps.iter().enumerate().all(|(i, s)| s.index as usize == i));
+    assert!(outcome.steps.iter().all(|s| s.finished_at.is_some()));
+    let indexes: Vec<_> = fakes.requests().iter().map(|r| r.step).collect();
+    assert_eq!(indexes, [0, 1, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_findings_are_kept_in_the_outcome_including_non_blocking_ones() {
+    let fakes = Arc::new(Fakes::new().agent(|request, _| {
+        if request.role == AgentRole::Review {
+            completed(vec![ReviewFinding {
+                severity: "low".to_owned(),
+                message: "Nome pouco claro".to_owned(),
+                file: Some("b.rs".to_owned()),
+                line: Some(3),
+            }])
+        } else {
+            completed(Vec::new())
+        }
+    }));
+
+    let outcome = run_ticket(&fakes, ticket_request(policy(), Cooldowns::new())).await;
+
+    assert_eq!(outcome.status, TicketStatus::ReadyForReview);
+    assert_eq!(outcome.findings.len(), 1);
+    assert_eq!(outcome.findings[0].message, "Nome pouco claro");
+    let review = outcome.steps.iter().find(|s| s.kind == StepKind::Review).unwrap();
+    assert_eq!(review.findings, outcome.findings);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rate_limited_profile_hands_over_to_the_next_with_context() {
     let fakes = Arc::new(Fakes::new().agent(|request, _| {
         if request.profile.name == "claude-work" {
@@ -338,6 +399,7 @@ async fn a_stacked_run_chains_branches_and_stops_at_the_first_ticket_that_does_n
                 summary: "Faltou contexto".to_owned(),
                 retry_after_secs: None,
                 findings: Vec::new(),
+                ..Default::default()
             }
         } else {
             completed(Vec::new())
@@ -542,6 +604,7 @@ fn completed(findings: Vec<ReviewFinding>) -> AgentOutcome {
         summary: "ok".to_owned(),
         retry_after_secs: None,
         findings,
+        ..Default::default()
     }
 }
 
@@ -551,6 +614,7 @@ fn rate_limited() -> AgentOutcome {
         summary: "limite".to_owned(),
         retry_after_secs: Some(2),
         findings: Vec::new(),
+        ..Default::default()
     }
 }
 

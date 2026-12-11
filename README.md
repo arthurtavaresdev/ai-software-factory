@@ -100,6 +100,50 @@ O `systemd-inhibit` impede que a máquina suspenda enquanto o worker roda, mas a
 
 O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.
 
+### O relatório da manhã
+
+Cada rodada grava `storage/app/factory/runs/<run-id>/report.md` e `report.json`. O Markdown traz:
+
+- **Prontas para revisão:** link da PR, branch e base, resumo dos testes, correções usadas e todos os achados da revisão, inclusive os de severidade `low` e `info`, que não bloqueiam, e os das revisões anteriores, que uma correção já atendeu.
+- **Bloqueios:** o motivo completo, os achados da última revisão e o histórico de etapas (implementação, quality gates, revisão, correção e publicação), com o perfil e o resultado de cada uma.
+- **Aguardando dependências:** os tickets que esperam outra tarefa, com o motivo.
+- **Uso dos agentes:** uma linha por perfil, com execuções, limites atingidos, tokens, custo e tempo.
+
+O `report.json` tem os mesmos dados completos (`steps` e `findings` de cada ticket), para quem quiser processá-los.
+
+## Traces (OpenTelemetry)
+
+Cada ticket vira um trace. A raiz é `factory.ticket`, e há um span por tentativa de cada etapa: `factory.agent.execute`, `factory.quality_gates.run`, `factory.change.publish`, `factory.workspace.prepare` e `factory.tracker.update`. A rodada tem um trace próprio, `factory.run`, com o `report.write` e links para os tickets.
+
+Os atributos ficam em `factory.*`: rodada, ticket, perfil e papel do agente, tentativa, resultado, gates, quantidade de achados (total e bloqueantes) e uso (tokens, custo, tempo). Prompt, diff, transcript, texto do ticket e mensagens de erro nunca entram. Um span com falha diz só que falhou, e o erro completo fica no log do worker.
+
+Para ver no Grafana local (Tempo):
+
+```sh
+docker compose --profile observability up -d   # Grafana em http://localhost:3000, OTLP em 4318
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 laravel factory:worker
+```
+
+No Grafana, abra Explore → Tempo e busque por `{ name = "factory.ticket" }` ou pelo atributo `factory.run_id`. Para o Datadog, aponte `OTEL_EXPORTER_OTLP_ENDPOINT` para um Datadog Agent com OTLP habilitado (`http://localhost:4318`). Para outro serviço OTLP/HTTP, use `OTEL_EXPORTER_OTLP_HEADERS` para a chave.
+
+Sem `OTEL_EXPORTER_OTLP_ENDPOINT` (ou com `OTEL_SDK_DISABLED=true`), nada é exportado e o Laravel segue com o comportamento padrão. Os IDs são derivados da rodada e do ticket, então tentativas repetidas e workers diferentes caem no mesmo trace. A raiz do ticket é enviada quando o relatório é escrito, com o início e o fim gravados pelo workflow. Até lá, as etapas já aparecem no Tempo, só que sem o span pai.
+
+## Painel
+
+```sh
+npm install && npm run build         # uma vez, e depois de mudar o frontend (ou npm run dev:vite)
+cargo run                            # http://127.0.0.1:8000
+```
+
+O painel mostra as rodadas, o ticket e a etapa em andamento, qual agente está trabalhando, o uso de cada perfil (execuções, limites atingidos, tokens, custo e tempo, além dos cooldowns ativos), as PRs abertas pela fábrica, os achados da revisão e o transcript de cada etapa de agente, com o prompt enviado e o stderr. As páginas de rodada, de ticket e de transcript se atualizam sozinhas enquanto há algo em andamento.
+
+- **Rodada em andamento:** lida por query no Temporal. Precisa do `factory:worker` de pé.
+- **Rodada encerrada:** lida do `report.json` em `FACTORY_ARTIFACTS_PATH`. Se o arquivo não estiver ali, o resultado do workflow é lido do histórico do Temporal, sem precisar do worker.
+- **Temporal:** cada rodada, e cada ticket que chegou a rodar, tem um link para o seu workflow na UI do Temporal, montado a partir de `TEMPORAL_UI_URL` e `TEMPORAL_NAMESPACE`.
+- **Transcripts:** lidos de `FACTORY_ARTIFACTS_PATH/runs/<run-id>/transcripts/`. O painel só abre arquivos dentro do diretório da própria rodada.
+
+**O painel não tem login.** Ele mostra código, diffs e saídas de comando do repositório-alvo, então escuta só em `127.0.0.1` (o padrão do `laravel serve`). Não defina `SERVER_HOST=0.0.0.0` nem o exponha por proxy. Ele não usa banco: com `SESSION_DRIVER=cookie` e `CACHE_STORE=memory` (o padrão do `.env.example`), a web sobe sem o Postgres. O `APP_KEY` precisa estar preenchido (`laravel key:generate`), porque a sessão em cookie é cifrada.
+
 ## Configuração
 
 | Variável | Padrão |
@@ -125,6 +169,8 @@ O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.
 | `FACTORY_AGENT_TIMEOUT_SECS` | `1800` |
 | `FACTORY_GATES` | `simulation`. Com `sandbox`, roda os checks reais de `FACTORY_GATES_PATH` (exige `FACTORY_REPOSITORY_PATH`) |
 | `FACTORY_GATES_PATH` | `policies/gates.json` |
+| `OTEL_SERVICE_NAME` | `ai-software-factory` no `.env.example` (sem ele, `APP_NAME`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | vazio: sem traces. Com uma URL, exporta OTLP/HTTP (`/v1/traces` é acrescentado) |
 
 ## ClickUp
 
@@ -260,6 +306,20 @@ Um limite de uso, lido do `rate_limit_event` do Claude ou das mensagens de erro 
 
 Teste de fumaça com a conta real, que gasta muito pouco: `FACTORY_SMOKE_PROFILE=claude-work cargo test --test agents -- --ignored`.
 
+### Transcripts
+
+Cada execução de agente guarda a conversa inteira, e não só o resumo final, em `FACTORY_ARTIFACTS_PATH/runs/<run-id>/transcripts/<task-id>/`:
+
+| Arquivo | Conteúdo |
+|---|---|
+| `03-review-claude.jsonl` | O stream bruto do CLI (`stream-json` do Claude, `--json` do Codex): pensamento, mensagens, ferramentas, comandos e resultado |
+| `03-review-claude.prompt.md` | O prompt enviado ao agente |
+| `03-review-claude.stderr.log` | O stderr do CLI |
+
+O prefixo é o índice da etapa no ticket, seguido do papel e do perfil. O `.jsonl` é escrito enquanto o agente trabalha, então dá para acompanhar uma etapa em andamento com `tail -f`. Quando o Temporal repete a activity, a nova tentativa grava `03-review-claude.retry-2.*` e a anterior fica intacta.
+
+O caminho do `.jsonl` e o uso da execução (tokens, cache, custo, turnos e duração, lidos do evento `result` do Claude ou dos `turn.completed` do Codex) ficam no passo do ticket, no `report.json`. Quem grava os arquivos é o worker, fora do sandbox: o agente nunca enxerga o diretório de artifacts. Os transcripts podem conter trechos do código e das saídas de comandos do repositório-alvo, então trate esse diretório como o próprio repositório. Na simulação, cada etapa grava um transcript curto e um uso fictício.
+
 ## Quality gates
 
 Com `FACTORY_GATES=sandbox`, os checks de `policies/gates.json` rodam em ordem no worktree: `dotnet restore`, `dotnet build` e `dotnet test`. Eles param no primeiro que falha. Cada check roda num `bwrap` sem rede e sem nada da máquina além do worktree e do cache `~/.nuget/packages`, montado em modo leitura. Os gates nunca executam o código dos agentes com acesso à internet nem aos seus arquivos. Um pacote novo que não esteja no cache faz o restore falhar.
@@ -292,13 +352,17 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 | `src/services/ports.rs` | Interfaces de ClickUp, workspace, agentes, quality gates, publicação e relatório |
 | `src/services/worktrees.rs` | Um `git worktree` por ticket, com base configurável para a pilha |
 | `src/services/pull_requests.rs` | Commit assinado, push e PR no GitHub com o template do repositório |
-| `src/services/agents.rs` | Claude Code e Codex headless, prompts e leitura do resultado |
+| `src/services/agents.rs` | Claude Code e Codex headless, prompts, leitura do resultado e do uso, transcript ao vivo |
+| `src/services/transcripts.rs` | Arquivos de transcript por etapa e leitura do stream do Claude e do Codex em entradas legíveis |
 | `src/services/gates.rs` | Quality gates offline em sandbox, com comparação contra a base |
 | `src/services/sandbox.rs` | Isolamento dos agentes com bubblewrap |
 | `src/services/simulation.rs` | Implementação simulada das interfaces |
 | `src/services/reports.rs` | Relatório da manhã em Markdown e JSON |
 | `src/services/temporal.rs` | Conexão com o Temporal e registro do worker |
+| `src/services/telemetry.rs` | Traces: spans das etapas, raiz do ticket e da rodada, exportador OTLP |
 | `src/console/factory.rs` | Comandos `factory:*` |
+| `src/services/dashboard.rs` | Leitura das rodadas para o painel e o `factory:status`: queries no Temporal e `report.json` |
+| `src/http/handlers/dashboard.rs`, `resources/js/pages/Dashboard/` | Painel em Inertia + React |
 | `src/support/factory.rs` | Tipos trocados entre workflows e activities |
 
 ## Testes
@@ -307,4 +371,4 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 cargo test
 ```
 
-`tests/factory_workflows.rs` sobe um servidor Temporal local por teste (o SDK baixa o binário na primeira execução) e roda os workflows com portas falsas. `tests/planning.rs` cobre as regras de planejamento, inclusive as da pilha. `tests/worktrees.rs` cria repositórios git temporários para validar os worktrees.
+`tests/dashboard.rs` monta um diretório de artifacts temporário e testa as páginas do painel, inclusive a recusa de transcripts fora da rodada; o frontend é checado com `npm run types:check` e `npm run check`. `tests/factory_workflows.rs` sobe um servidor Temporal local por teste (o SDK baixa o binário na primeira execução) e roda os workflows com portas falsas. `tests/planning.rs` cobre as regras de planejamento, inclusive as da pilha. `tests/worktrees.rs` cria repositórios git temporários para validar os worktrees.

@@ -58,7 +58,7 @@ Arquivo: `src/workflows/night_run.rs`. ID do workflow: o `run-id` (um ID repetid
    - Sem `--stack`, todos partem da branch base.
    - Com `--stack`, cada um parte da branch do anterior. Um ticket já em revisão vira a base do próximo. O primeiro que não chega à revisão para a sequência, e os seguintes vão para "aguardando" com o motivo.
    - Os *cooldowns* dos agentes passam de um ticket para o seguinte. Um perfil que esgotou o limite no ticket 2 não é tentado de novo no ticket 3 antes da hora.
-4. **Escreve o relatório** pela activity `report.write`, em Markdown e JSON.
+4. **Escreve o relatório** pela activity `report.write`, em Markdown e JSON. O Markdown é montado só a partir do `RunReport` (`reports::render`, código puro): achados completos de cada ticket, histórico de etapas dos bloqueados e uso por perfil somado dos `steps`. Um dado que não está no `RunReport` não entra no relatório.
 
 ### `TicketWorkflow`, um ticket
 
@@ -185,17 +185,22 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/services/simulation.rs` | Implementação simulada de todas as portas, usada por padrão e nos testes |
 | `src/services/{clickup,worktrees,agents,gates,pull_requests,reports}.rs` | Implementações reais das portas |
 | `src/services/sandbox.rs` | Montagem do `bwrap` para agentes e gates |
+| `src/services/transcripts.rs` | `TranscriptFiles::reserve` (arquivos `.jsonl`, `.prompt.md` e `.stderr.log` de cada etapa, com `.retry-N` numa repetição) e `normalize`, que transforma o stream do CLI em entradas legíveis |
 | `src/services/signing.rs` | Chave GPG da automação e wrapper não interativo para o git |
 | `src/services/temporal.rs` | Conexão com o Temporal e opções do worker |
+| `src/services/telemetry.rs` | OpenTelemetry: IDs determinísticos por (rodada, ticket), spans das etapas (`Traced`), `TracedReports` e o provider OTLP/HTTP |
 | `src/support/factory.rs` | Tipos serializáveis trocados entre workflows e activities |
 | `src/config/factory.rs` | Configuração lida do `.env` (`FACTORY_*`, `TEMPORAL_*`, `CLICKUP_*`) |
 | `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env`), `factory:run` (inicia o workflow), `factory:status` (queries) e `factory:report` (espera o resultado) |
 | `src/console/signing.rs` | `factory:unlock`, `factory:signing-check` |
+| `src/services/dashboard.rs` | Leitura das rodadas para o painel e o `factory:status`: queries no Temporal para as rodadas em andamento, `report.json` (ou o resultado do workflow) para as encerradas, e validação do caminho dos transcripts |
+| `src/http/handlers/dashboard.rs`, `src/routes/web.rs` | Rotas e handlers do painel |
+| `resources/js/pages/Dashboard/` | Páginas do painel (`Runs`, `Run`, `Ticket`, `Transcript`) em React, com `usePoll` |
 | `policies/default.json` | Perfis de agente, status e etiquetas do tracker, limite de correções e esperas |
 | `policies/gates.json` | Checks dos gates e toolchain montado no sandbox |
 | `tickets/simulation.json` | Backlog da simulação |
 
-`src/http`, `src/models`, `resources/` e `database/` ainda são o esqueleto do template do Laravel for Rust. A fábrica não usa nenhum deles hoje.
+`src/models` e `database/` ainda são o esqueleto do template do Laravel for Rust. A fábrica não usa nenhum deles hoje: o painel não tem banco nem login.
 
 ## Comandos
 
@@ -220,6 +225,16 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 - **Tipos que atravessam o Temporal** ficam em `src/support/factory.rs`, com `Serialize` e `Deserialize`. Mudar um campo quebra rodadas em andamento, então prefira campos opcionais ou com `#[serde(default)]`.
 - **Processos externos** rodam por `laravel::process::Process`. Não use `std::process` nem `tokio::process` direto, porque o cancelamento depende do `kill_on_drop` dele.
 
+## Traces
+
+O código fica em `src/services/telemetry.rs`. O `src/app.rs` registra o provider em `with_logging`, e o `within` em `activities.rs` envolve cada tentativa num span.
+
+- **Um trace por ticket.** O `trace_id` e o `span_id` da raiz são derivados de `(run_id, task_id)` por FNV-1a, um hash estável entre builds, ao contrário do `DefaultHasher`. Cada activity com rodada e ticket aponta para essa raiz como pai remoto, e as que só têm a rodada apontam para a raiz da rodada. O `load_backlog` não recebe o `run_id` e fica num trace próprio.
+- **A raiz é emitida depois, pelo `TracedReports`**, um decorador do `ReportWriter`, no `report.write`, com os tempos do `TicketOutcome`. Nenhuma activity foi adicionada, então o replay não muda. Um `BTreeSet` em memória evita emitir a mesma raiz duas vezes no mesmo processo.
+- **Provider próprio.** O SDK 0.33 ignora `with_trace_id`/`with_span_id` do `SpanBuilder`, então o provider usa o `FactoryIds`, um `IdGenerator` que devolve os IDs pedidos por `with_ids` só na thread atual e restaura o valor anterior ao sair, mesmo num panic. Fora disso, os IDs são aleatórios. O provider replica o exportador do Laravel (mesmo endpoint, cabeçalhos, resource e sampler) e é entregue a ele por `logging.tracer_provider`. Sem endpoint, nada é registrado.
+- **Nada sensível nos atributos.** Prompt, diff, transcript, texto do ticket e mensagens de erro ficam fora dos spans. Uma falha grava só uma descrição genérica, e o erro completo vai para o log. Números são gravados como `i64`, porque um `u64` gravado depois da criação do span sai como string.
+- **Uma activity nova** precisa de uma função de span em `telemetry.rs` e de `Traced` para o tipo que ela devolve.
+
 ## Segurança
 
 Esta é a parte que não pode regredir:
@@ -228,10 +243,12 @@ Esta é a parte que não pode regredir:
   - Os agentes enxergam só o worktree (`/work`), o diretório do próprio perfil e o toolchain, em modo leitura.
   - Os gates rodam sem rede.
   - Nunca monte o `GNUPGHOME` da assinatura, o socket do `gpg-agent`, o `~/.config/gh`, o `.env` ou a home real.
+  - Nunca monte o diretório de artifacts. Os transcripts são gravados pelo worker, fora do sandbox, a partir da saída do CLI.
 - **O `.git` do worktree é somente leitura para os agentes.** Quem faz commit e push é a publicação, nunca o agente.
 - **Escrita no tracker real** só acontece com `FACTORY_CLICKUP_WRITES=true`. Testes e desenvolvimento usam a simulação ou o dry-run.
 - **Nunca imprima, registre ou copie tokens e senhas:** `CLICKUP_TOKEN`, a senha da chave e o conteúdo do `.env`.
 - **A fábrica nunca faz merge e nunca escreve na branch base.** Ela trabalha só em branches `auto/<ticket>`, cada uma num `git worktree` fora do checkout principal.
+- **O painel é só local e só leitura.** Ele não tem login, escuta em `127.0.0.1` e nunca dispara nada no Temporal. Um caminho de transcript vem do estado do workflow e só é aberto por `dashboard::transcript_path`, que exige um caminho relativo, sem `..`, que resolva (seguindo links) para dentro de `runs/<run-id>/`. Não exponha o painel em outra interface sem antes colocar autenticação.
 - **Caminhos vindos da configuração precisam ser absolutos** antes de entrar em git ou no sandbox, porque os comandos rodam dentro do worktree. Já houve bugs com `gpg.program` e com o diretório de baselines por causa disso.
 
 ## Testes

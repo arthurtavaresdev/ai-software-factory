@@ -1,10 +1,11 @@
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use laravel::process::Process;
+use laravel::process::{OutputKind, Process};
 use laravel::time::ToSpan;
 use regex::Regex;
 use serde::Deserialize;
@@ -12,7 +13,8 @@ use serde_json::Value;
 
 use crate::services::ports::{AgentRunner, PortResult};
 use crate::services::sandbox::{Sandbox, expand_home};
-use crate::support::factory::{AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, ReviewFinding};
+use crate::services::transcripts::TranscriptFiles;
+use crate::support::factory::{AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, AgentUsage, ReviewFinding};
 
 const IMPLEMENT_TOOLS: &str = "Read,Glob,Grep,Edit,Write,Bash";
 const REVIEW_TOOLS: &str = "Read,Glob,Grep";
@@ -31,6 +33,7 @@ pub struct CliAgents {
     timeout_secs: u64,
     read_only_mounts: Vec<(PathBuf, String)>,
     env: Vec<(String, String)>,
+    transcripts: Option<PathBuf>,
 }
 
 impl CliAgents {
@@ -41,6 +44,29 @@ impl CliAgents {
             timeout_secs,
             read_only_mounts,
             env,
+            transcripts: None,
+        }
+    }
+
+    /// Streams each run to `<artifacts>/runs/<run>/transcripts/<task>/`. The worker writes these
+    /// files from outside the sandbox: the artifacts directory is never mounted for the agent.
+    pub fn transcripts(mut self, artifacts: PathBuf) -> Self {
+        self.transcripts = Some(artifacts);
+        self
+    }
+
+    fn reserve(&self, request: &AgentRequest, prompt: &str) -> Option<TranscriptFiles> {
+        let artifacts = self.transcripts.as_ref()?;
+        let files = TranscriptFiles::reserve(artifacts, request).and_then(|files| {
+            std::fs::write(&files.prompt, prompt)?;
+            Ok(files)
+        });
+        match files {
+            Ok(files) => Some(files),
+            Err(error) => {
+                tracing::warn!(task_id = %request.task_id, error = %error, "não foi possível gravar o transcript");
+                None
+            }
         }
     }
 
@@ -151,14 +177,32 @@ impl AgentRunner for CliAgents {
             _ => None,
         };
 
+        let prompt = prompt(&request, diff.as_deref());
+        let transcript = self.reserve(&request, &prompt);
+        let relative = transcript.as_ref().map(|t| t.relative.clone());
+
         tracing::info!(task_id = %request.task_id, profile = %request.profile.name, role = ?request.role, "agente iniciado");
-        let result = Process::new(command)
+        let started = Instant::now();
+        let mut process = Process::new(command)
             .without_inheriting_env()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .input(prompt(&request, diff.as_deref()))
-            .timeout((self.timeout_secs as i64).seconds())
-            .run()
-            .await;
+            .input(prompt)
+            .timeout((self.timeout_secs as i64).seconds());
+        if let Some(files) = transcript {
+            let mut stream = files.stream;
+            let mut stderr = std::fs::File::create(&files.stderr).ok();
+            process = process.on_output(move |output| {
+                let _ = match output.kind() {
+                    OutputKind::Stdout => stream.write_all(output.bytes()),
+                    OutputKind::Stderr => match stderr.as_mut() {
+                        Some(file) => file.write_all(output.bytes()),
+                        None => Ok(()),
+                    },
+                };
+            });
+        }
+        let result = process.run().await;
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let outcome = match result {
             Ok(result) => outcome(
@@ -171,6 +215,7 @@ impl AgentRunner for CliAgents {
             ),
             Err(error) => failed(format!("O agente não terminou: {error}")),
         };
+        let usage = outcome.usage.clone();
         let outcome = if request.role == AgentRole::Implement
             && outcome.status == AgentOutcomeStatus::Completed
             && self
@@ -183,6 +228,13 @@ impl AgentRunner for CliAgents {
         } else {
             outcome
         };
+        let mut outcome = outcome;
+        let mut usage = usage.unwrap_or_default();
+        if usage.duration_ms == 0 {
+            usage.duration_ms = elapsed;
+        }
+        outcome.usage = Some(usage);
+        outcome.transcript = relative;
         tracing::info!(task_id = %request.task_id, profile = %request.profile.name, status = ?outcome.status, "agente terminou");
         Ok(outcome)
     }
@@ -261,6 +313,45 @@ pub fn prompt(request: &AgentRequest, diff: Option<&str>) -> String {
 }
 
 pub fn outcome(provider: &str, role: AgentRole, stdout: &str, stderr: &str, exit_ok: bool, now: u64) -> AgentOutcome {
+    let mut result = classify(provider, role, stdout, stderr, exit_ok, now);
+    result.usage = usage(provider, stdout);
+    result
+}
+
+/// Adds up what a run consumed: Claude reports it in its `result` event, Codex in each `turn.completed`.
+pub fn usage(provider: &str, stdout: &str) -> Option<AgentUsage> {
+    let count = |value: &Value| value.as_u64().unwrap_or_default();
+    let mut usage: Option<AgentUsage> = None;
+
+    for event in stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        match (provider, event["type"].as_str().unwrap_or_default()) {
+            ("claude", "result") => {
+                let tokens = &event["usage"];
+                usage = Some(AgentUsage {
+                    input_tokens: count(&tokens["input_tokens"]) + count(&tokens["cache_creation_input_tokens"]),
+                    output_tokens: count(&tokens["output_tokens"]),
+                    cache_read_tokens: count(&tokens["cache_read_input_tokens"]),
+                    cost_usd: event["total_cost_usd"].as_f64(),
+                    duration_ms: count(&event["duration_ms"]),
+                    turns: u32::try_from(count(&event["num_turns"])).unwrap_or(u32::MAX),
+                });
+            }
+            ("codex", "turn.completed") => {
+                let tokens = &event["usage"];
+                let total = usage.get_or_insert_with(AgentUsage::default);
+                total.input_tokens += count(&tokens["input_tokens"]);
+                total.output_tokens += count(&tokens["output_tokens"]);
+                total.cache_read_tokens += count(&tokens["cached_input_tokens"]);
+                total.turns += 1;
+            }
+            _ => {}
+        }
+    }
+
+    usage
+}
+
+fn classify(provider: &str, role: AgentRole, stdout: &str, stderr: &str, exit_ok: bool, now: u64) -> AgentOutcome {
     let mut last_message = String::new();
     let mut failures: Vec<String> = Vec::new();
     let mut succeeded = false;
@@ -340,6 +431,7 @@ pub fn outcome(provider: &str, role: AgentRole, stdout: &str, stderr: &str, exit
             summary: short(&last_message),
             retry_after_secs: None,
             findings,
+            ..Default::default()
         };
     }
 
@@ -349,6 +441,7 @@ pub fn outcome(provider: &str, role: AgentRole, stdout: &str, stderr: &str, exit
             summary: "Limite de uso atingido".to_owned(),
             retry_after_secs: resets_at.map(|at| at.saturating_sub(now).max(60)),
             findings: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -392,6 +485,7 @@ fn failed(summary: String) -> AgentOutcome {
         summary,
         retry_after_secs: None,
         findings: Vec::new(),
+        ..Default::default()
     }
 }
 
