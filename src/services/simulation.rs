@@ -5,12 +5,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use serde_json::json;
+use std::io::Write as _;
 use tokio::io::AsyncWriteExt;
 
 use crate::services::ports::{AgentRunner, ChangePublisher, PortResult, QualityGates, WorkTracker, Workspaces};
+use crate::services::transcripts::TranscriptFiles;
 use crate::support::factory::{
-    AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, DependencyRef, GateCheck, GateReport, GateRequest,
-    PublishRequest, PublishedChange, ReviewFinding, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
+    AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, AgentUsage, DependencyRef, GateCheck, GateReport,
+    GateRequest, PublishRequest, PublishedChange, ReviewFinding, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,6 +216,46 @@ impl Workspaces for Simulation {
 #[async_trait]
 impl AgentRunner for Simulation {
     async fn execute(&self, request: AgentRequest) -> PortResult<AgentOutcome> {
+        let mut result = self.simulate(&request).await?;
+        result.usage = Some(AgentUsage {
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 800,
+            cost_usd: Some(0.01),
+            duration_ms: u64::try_from(self.step_delay.as_millis()).unwrap_or(u64::MAX),
+            turns: 3,
+        });
+        result.transcript = Some(self.record(&request, &result)?);
+        Ok(result)
+    }
+}
+
+impl Simulation {
+    /// Writes a short Claude-style stream, so the panel and the report have something to show.
+    fn record(&self, request: &AgentRequest, result: &AgentOutcome) -> PortResult<String> {
+        let mut files = TranscriptFiles::reserve(&self.artifacts, request)?;
+        std::fs::write(&files.prompt, crate::services::agents::prompt(request, None))?;
+        std::fs::write(&files.stderr, "")?;
+        let item = &request.ticket.item;
+        let events = [
+            json!({"type": "system", "subtype": "init", "model": "simulação"}),
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "thinking", "thinking": format!("Preciso entender o ticket {} antes de mexer no código.", item.display_id())},
+                {"type": "text", "text": format!("Lendo o ticket {}: {}", item.display_id(), item.name)},
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "/work/AGENTS.md"}},
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": "# Regras do repositório (simulado)"},
+            ]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": result.summary}),
+        ];
+        for event in events {
+            writeln!(files.stream, "{event}")?;
+        }
+        Ok(files.relative)
+    }
+
+    async fn simulate(&self, request: &AgentRequest) -> PortResult<AgentOutcome> {
         let scenario = self.scenario(&request.task_id);
         tracing::info!(task_id = %request.task_id, profile = %request.profile.name, role = ?request.role, handoff = request.handoff.len(), "agente simulado executando");
         tokio::time::sleep(self.step_delay).await;

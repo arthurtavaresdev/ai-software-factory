@@ -185,6 +185,7 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/services/simulation.rs` | Implementação simulada de todas as portas, usada por padrão e nos testes |
 | `src/services/{clickup,worktrees,agents,gates,pull_requests,reports}.rs` | Implementações reais das portas |
 | `src/services/sandbox.rs` | Montagem do `bwrap` para agentes e gates |
+| `src/services/transcripts.rs` | `TranscriptFiles::reserve` (arquivos `.jsonl`, `.prompt.md` e `.stderr.log` de cada etapa, com `.retry-N` numa repetição) e `normalize`, que transforma o stream do CLI em entradas legíveis |
 | `src/services/signing.rs` | Chave GPG da automação e wrapper não interativo para o git |
 | `src/services/temporal.rs` | Conexão com o Temporal e opções do worker |
 | `src/support/factory.rs` | Tipos serializáveis trocados entre workflows e activities |
@@ -228,6 +229,7 @@ Esta é a parte que não pode regredir:
   - Os agentes enxergam só o worktree (`/work`), o diretório do próprio perfil e o toolchain, em modo leitura.
   - Os gates rodam sem rede.
   - Nunca monte o `GNUPGHOME` da assinatura, o socket do `gpg-agent`, o `~/.config/gh`, o `.env` ou a home real.
+  - Nunca monte o diretório de artifacts. Os transcripts são gravados pelo worker, fora do sandbox, a partir da saída do CLI.
 - **O `.git` do worktree é somente leitura para os agentes.** Quem faz commit e push é a publicação, nunca o agente.
 - **Escrita no tracker real** só acontece com `FACTORY_CLICKUP_WRITES=true`. Testes e desenvolvimento usam a simulação ou o dry-run.
 - **Nunca imprima, registre ou copie tokens e senhas:** `CLICKUP_TOKEN`, a senha da chave e o conteúdo do `.env`.

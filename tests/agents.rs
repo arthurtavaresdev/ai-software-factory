@@ -1,4 +1,4 @@
-use app::services::agents::{outcome, prompt, review_findings};
+use app::services::agents::{outcome, prompt, review_findings, usage};
 use app::services::sandbox::Sandbox;
 use app::support::factory::{
     AgentOutcomeStatus, AgentProfile, AgentRequest, AgentRole, TicketContext, WorkItem, Workspace,
@@ -58,6 +58,47 @@ fn a_successful_codex_run_returns_the_last_agent_message() {
 
     assert_eq!(result.status, AgentOutcomeStatus::Completed);
     assert_eq!(result.summary, "Corrigi o teste quebrado.");
+}
+
+#[laravel::test]
+fn claude_usage_comes_from_its_result_event() {
+    let stdout = [
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Pronto"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Pronto","usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":300,"output_tokens":50},"total_cost_usd":0.42,"duration_ms":61000,"num_turns":7}"#,
+    ]
+    .join("\n");
+
+    let result = outcome("claude", AgentRole::Implement, &stdout, "", true, NOW);
+
+    let usage = result.usage.unwrap();
+    assert_eq!(usage.input_tokens, 120);
+    assert_eq!(usage.cache_read_tokens, 300);
+    assert_eq!(usage.output_tokens, 50);
+    assert_eq!(usage.cost_usd, Some(0.42));
+    assert_eq!(usage.duration_ms, 61000);
+    assert_eq!(usage.turns, 7);
+}
+
+#[laravel::test]
+fn codex_usage_adds_up_every_completed_turn() {
+    let stdout = [
+        r#"{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":80}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":100,"output_tokens":20}}"#,
+    ]
+    .join("\n");
+
+    let usage = usage("codex", &stdout).unwrap();
+
+    assert_eq!(usage.input_tokens, 1500);
+    assert_eq!(usage.cache_read_tokens, 500);
+    assert_eq!(usage.output_tokens, 100);
+    assert_eq!(usage.turns, 2);
+    assert_eq!(usage.cost_usd, None);
+}
+
+#[laravel::test]
+fn a_run_without_usage_events_reports_none() {
+    assert!(usage("claude", "nada").is_none());
 }
 
 #[laravel::test]
@@ -228,6 +269,81 @@ async fn an_implementation_that_changes_nothing_fails(
 }
 
 #[laravel::test]
+async fn each_run_keeps_its_transcript_prompt_and_stderr_and_a_retry_never_overwrites(
+    _app: laravel::testing::prelude::Application,
+) -> laravel::Result<()> {
+    use app::services::agents::CliAgents;
+    use app::services::ports::AgentRunner;
+
+    let (root, mut request) = fake_agent_request("transcript");
+    request.step = 3;
+    let artifacts = root.join("artifacts");
+    let agents = CliAgents::new(60, Vec::new(), Vec::new()).transcripts(artifacts.clone());
+
+    let first = agents.execute(request.clone()).await.unwrap();
+    let second = agents.execute(request).await.unwrap();
+
+    let directory = "runs/run-1/transcripts/feat-1";
+    assert_eq!(
+        first.transcript.as_deref(),
+        Some(format!("{directory}/03-implement-claude-work.jsonl").as_str())
+    );
+    assert_eq!(
+        second.transcript.as_deref(),
+        Some(format!("{directory}/03-implement-claude-work.retry-2.jsonl").as_str())
+    );
+    let read = |name: &str| std::fs::read_to_string(artifacts.join(directory).join(name)).unwrap();
+    let stream = read("03-implement-claude-work.jsonl");
+    assert!(stream.contains("Lendo o ticket"));
+    assert!(stream.contains("\"result\":\"Nada a fazer.\""));
+    assert!(read("03-implement-claude-work.prompt.md").contains("# Ticket FEAT-1: Criar solicitação"));
+    assert!(read("03-implement-claude-work.stderr.log").contains("aviso do cli"));
+    assert!(read("03-implement-claude-work.retry-2.jsonl").contains("Lendo o ticket"));
+    let usage = first.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.turns), (10, 5, 2));
+    assert_eq!(usage.cost_usd, Some(0.02));
+    assert!(!std::path::Path::new(&first.transcript.unwrap()).is_absolute());
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_transcript_is_written_while_the_agent_is_still_running(
+    _app: laravel::testing::prelude::Application,
+) -> laravel::Result<()> {
+    use app::services::agents::CliAgents;
+    use app::services::ports::AgentRunner;
+
+    let (root, request) = fake_agent_request("live");
+    let workspace = std::path::PathBuf::from(&request.workspace.path);
+    std::fs::write(workspace.join("hang"), "").unwrap();
+    let artifacts = root.join("artifacts");
+    let stream = artifacts.join("runs/run-1/transcripts/feat-1/00-implement-claude-work.jsonl");
+    let agents = CliAgents::new(60, Vec::new(), Vec::new()).transcripts(artifacts.clone());
+
+    let (result, seen_while_running) = tokio::join!(agents.execute(request), async {
+        while !workspace.join("started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        for _ in 0..20 {
+            if std::fs::read_to_string(&stream).is_ok_and(|s| s.contains("Lendo o ticket")) {
+                return !workspace.join("survived").exists();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    });
+
+    assert!(result.is_ok());
+    assert!(
+        seen_while_running,
+        "o transcript só apareceu depois que o agente terminou"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[laravel::test]
 async fn cancelling_the_activity_kills_the_running_agent(
     _app: laravel::testing::prelude::Application,
 ) -> laravel::Result<()> {
@@ -290,7 +406,7 @@ fn fake_agent_request(name: &str) -> (std::path::PathBuf, AgentRequest) {
     let script = bin.join(format!("claude.{name}"));
     std::fs::write(
         &script,
-        "#!/bin/sh\ncat >/dev/null\nif [ -f /work/hang ]; then touch /work/started; sleep 3; touch /work/survived; fi\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Nada a fazer.\"}'\n",
+        "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Lendo o ticket\"}]}}'\necho 'aviso do cli' >&2\nif [ -f /work/hang ]; then touch /work/started; sleep 3; touch /work/survived; fi\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Nada a fazer.\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"total_cost_usd\":0.02,\"num_turns\":2,\"duration_ms\":1500}'\n",
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
