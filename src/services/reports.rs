@@ -82,6 +82,7 @@ fn render_ready(md: &mut String, o: &TicketOutcome) {
     let _ = writeln!(md, "  - Testes: {}", o.test_summary.as_deref().unwrap_or("-"));
     let _ = writeln!(md, "  - Correções usadas: {}", o.corrections_used);
     render_findings(md, "Achados da revisão", &o.findings);
+    render_earlier_findings(md, o);
 }
 
 fn render_stopped(md: &mut String, o: &TicketOutcome) {
@@ -97,6 +98,7 @@ fn render_stopped(md: &mut String, o: &TicketOutcome) {
     if !o.findings.is_empty() {
         render_findings(md, "Achados da última revisão", &o.findings);
     }
+    render_earlier_findings(md, o);
     if !o.steps.is_empty() {
         let _ = writeln!(md, "  - Histórico:");
         for step in &o.steps {
@@ -125,6 +127,38 @@ fn render_findings(md: &mut String, title: &str, findings: &[ReviewFinding]) {
     let _ = writeln!(md, "  - {title} ({}):", findings.len());
     for finding in findings {
         let _ = writeln!(md, "    - {finding}");
+    }
+}
+
+/// The findings of every completed review but the last, which `findings` already shows: a fix
+/// answered them, and without this the report would say nothing about what the review caught.
+fn render_earlier_findings(md: &mut String, o: &TicketOutcome) {
+    let reviews: Vec<_> = o
+        .steps
+        .iter()
+        .filter(|s| s.kind == StepKind::Review && s.status == StepStatus::Completed)
+        .collect();
+    let earlier: Vec<String> = reviews
+        .iter()
+        .take(reviews.len().saturating_sub(1))
+        .enumerate()
+        .flat_map(|(round, step)| {
+            let profile = step.profile.as_deref().unwrap_or("-");
+            step.findings
+                .iter()
+                .map(move |f| format!("{f} (revisão {}, {profile})", round + 1))
+        })
+        .collect();
+    if earlier.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        md,
+        "  - Achados de revisões anteriores, corrigidos depois ({}):",
+        earlier.len()
+    );
+    for line in earlier {
+        let _ = writeln!(md, "    - {line}");
     }
 }
 

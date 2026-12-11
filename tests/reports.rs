@@ -27,6 +27,44 @@ fn findings_of_an_approved_ticket_appear_in_the_markdown_report() {
 }
 
 #[test]
+fn findings_of_earlier_review_rounds_stay_in_the_report_after_being_fixed() {
+    let mut first_review = step(
+        1,
+        StepKind::Review,
+        Some("claude-work"),
+        StepStatus::Completed,
+        "Revisão com apontamentos",
+    );
+    first_review.findings = vec![finding(
+        "high",
+        "Validação ausente para entrada vazia",
+        Some("src/feature.rs"),
+        Some(42),
+    )];
+    let mut approved = outcome("FAC-1", TicketStatus::ReadyForReview, "Pronto para revisão");
+    approved.corrections_used = 1;
+    approved.steps = vec![
+        step(0, StepKind::Implement, Some("claude-work"), StepStatus::Completed, "ok"),
+        first_review,
+        step(
+            2,
+            StepKind::Fix,
+            Some("claude-work"),
+            StepStatus::Completed,
+            "corrigido",
+        ),
+        step(3, StepKind::Review, Some("claude-work"), StepStatus::Completed, "ok"),
+    ];
+
+    let md = render(&report(vec![approved], Vec::new()));
+
+    let ready = section(&md, "## Prontas para revisão (1)");
+    assert!(ready.contains("Achados da revisão: nenhum"));
+    assert!(ready.contains("Achados de revisões anteriores, corrigidos depois (1):"));
+    assert!(ready.contains("[high] src/feature.rs:42: Validação ausente para entrada vazia (revisão 1, claude-work)"));
+}
+
+#[test]
 fn an_approved_ticket_without_findings_says_so() {
     let approved = outcome("FAC-1", TicketStatus::ReadyForReview, "Pronto para revisão");
 

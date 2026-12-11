@@ -104,7 +104,7 @@ O relatório e os eventos simulados do ClickUp ficam em `storage/app/factory/`.
 
 Cada rodada grava `storage/app/factory/runs/<run-id>/report.md` e `report.json`. O Markdown traz:
 
-- **Prontas para revisão:** link da PR, branch e base, resumo dos testes, correções usadas e todos os achados da revisão, inclusive os de severidade `low` e `info`, que não bloqueiam.
+- **Prontas para revisão:** link da PR, branch e base, resumo dos testes, correções usadas e todos os achados da revisão, inclusive os de severidade `low` e `info`, que não bloqueiam, e os das revisões anteriores, que uma correção já atendeu.
 - **Bloqueios:** o motivo completo, os achados da última revisão e o histórico de etapas (implementação, quality gates, revisão, correção e publicação), com o perfil e o resultado de cada uma.
 - **Aguardando dependências:** os tickets que esperam outra tarefa, com o motivo.
 - **Uso dos agentes:** uma linha por perfil, com execuções, limites atingidos, tokens, custo e tempo.
