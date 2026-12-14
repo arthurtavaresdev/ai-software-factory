@@ -184,6 +184,51 @@ fn the_worktree_root_cannot_live_inside_any_of_the_repositories() {
     assert!(result.is_err());
 }
 
+#[laravel::test]
+fn a_folder_stands_for_every_main_checkout_inside_it() {
+    let sandbox = Sandbox::new("folder");
+    sandbox.second_repository("financial", "main");
+    git(
+        &sandbox.repository,
+        [
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            &sandbox.root.join("repo-side").display().to_string(),
+        ],
+    );
+    std::fs::create_dir_all(sandbox.root.join("notes")).unwrap();
+
+    let parsed = repositories::parse(
+        Some(&format!(
+            "{}@develop;{}",
+            sandbox.repository.display(),
+            sandbox.root.display()
+        )),
+        "main",
+    )
+    .unwrap();
+
+    let summary: Vec<_> = parsed
+        .iter()
+        .map(|r| (r.name.as_str(), r.base_branch.as_str()))
+        .collect();
+    assert_eq!(summary, [("repo", "develop"), ("financial", "main")]);
+}
+
+#[laravel::test]
+fn a_folder_without_repositories_is_refused() {
+    let sandbox = Sandbox::new("empty-folder");
+    let empty = sandbox.root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+
+    let error = repositories::parse(Some(&empty.display().to_string()), "main").unwrap_err();
+
+    assert!(error.to_string().contains("não tem nenhum repositório git"));
+}
+
 struct Sandbox {
     root: PathBuf,
     repository: PathBuf,

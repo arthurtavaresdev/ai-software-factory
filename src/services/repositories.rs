@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 
 /// A repository the factory develops in. The name is the folder name, which is what a `repo:<name>`
 /// tag on a ticket refers to.
@@ -34,8 +34,10 @@ impl Repository {
 
 /// Reads `FACTORY_REPOSITORY_PATH`: paths separated by `;`, each optionally followed by `@<branch>` to
 /// override `FACTORY_BASE_BRANCH`. The first one is the default for tickets without a `repo:` tag.
+/// A folder that is not itself a repository stands for every main checkout directly inside it, in name
+/// order; a repository also listed on its own keeps its own entry, position and branch.
 pub fn parse(value: Option<&str>, default_base: &str) -> anyhow::Result<Vec<Repository>> {
-    let mut repositories: Vec<Repository> = Vec::new();
+    let mut entries: Vec<(Repository, bool)> = Vec::new();
 
     for entry in value
         .unwrap_or_default()
@@ -48,7 +50,26 @@ pub fn parse(value: Option<&str>, default_base: &str) -> anyhow::Result<Vec<Repo
             Some(_) => bail!("A entrada \"{entry}\" de FACTORY_REPOSITORY_PATH tem @ sem o nome da branch"),
             None => (entry, default_base),
         };
-        let repository = Repository::new(Path::new(path), base)?;
+        let path = Path::new(path);
+        if path.is_dir() && !path.join(".git").exists() {
+            for checkout in checkouts_in(path)? {
+                entries.push((Repository::new(checkout, base)?, false));
+            }
+        } else {
+            entries.push((Repository::new(path, base)?, true));
+        }
+    }
+
+    let listed: Vec<String> = entries
+        .iter()
+        .filter(|(_, explicit)| *explicit)
+        .map(|(r, _)| r.name.clone())
+        .collect();
+    let mut repositories: Vec<Repository> = Vec::new();
+    for (repository, explicit) in entries {
+        if !explicit && listed.contains(&repository.name) {
+            continue;
+        }
         if let Some(existing) = repositories.iter().find(|r| r.name == repository.name) {
             bail!(
                 "FACTORY_REPOSITORY_PATH tem dois repositórios com o nome {}: {} e {}",
@@ -61,6 +82,25 @@ pub fn parse(value: Option<&str>, default_base: &str) -> anyhow::Result<Vec<Repo
     }
 
     Ok(repositories)
+}
+
+/// The main checkouts directly inside a folder: a `.git` folder, not the `.git` file of a linked worktree.
+fn checkouts_in(folder: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut checkouts: Vec<PathBuf> = std::fs::read_dir(folder)
+        .with_context(|| format!("não foi possível ler a pasta {}", folder.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.join(".git").is_dir())
+        .collect();
+    checkouts.sort();
+    if checkouts.is_empty() {
+        bail!(
+            "A pasta {} de FACTORY_REPOSITORY_PATH não tem nenhum repositório git",
+            folder.display()
+        );
+    }
+
+    Ok(checkouts)
 }
 
 pub fn names(repositories: &[Repository]) -> Vec<String> {
