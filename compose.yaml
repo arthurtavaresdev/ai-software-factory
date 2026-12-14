@@ -1,6 +1,24 @@
 name: software-factory
 
 services:
+    postgres:
+        image: postgres:17
+        container_name: software-factory-postgres
+        environment:
+            POSTGRES_DB: laravel
+            POSTGRES_USER: postgres
+            POSTGRES_PASSWORD: password
+        ports:
+            - '127.0.0.1:${DB_PORT:-5052}:5432'
+        volumes:
+            - postgres-data:/var/lib/postgresql/data
+        healthcheck:
+            test: ['CMD-SHELL', 'pg_isready -U postgres -d laravel']
+            interval: 5s
+            timeout: 3s
+            retries: 10
+        restart: unless-stopped
+
     temporal:
         image: temporalio/temporal:1.10.2
         container_name: software-factory-temporal
@@ -20,14 +38,15 @@ services:
             - temporal-data:/home/temporal
         restart: unless-stopped
 
-  otel-lgtm:
-    image: ${OTEL_LGTM_IMAGE:-grafana/otel-lgtm:latest}
-    container_name: software-factory-otel-lgtm
-    profiles: ["observability"]
-    ports:
-      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
-      - "127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318"
-    restart: unless-stopped
+    otel-lgtm:
+        image: ${OTEL_LGTM_IMAGE:-grafana/otel-lgtm:latest}
+        container_name: software-factory-otel-lgtm
+        profiles: ['observability']
+        ports:
+            - '127.0.0.1:${GRAFANA_PORT:-3000}:3000'
+            - '127.0.0.1:${OTLP_HTTP_PORT:-4318}:4318'
+        restart: unless-stopped
 
 volumes:
+    postgres-data:
     temporal-data:
