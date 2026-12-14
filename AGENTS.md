@@ -90,6 +90,28 @@ flowchart TD
   - `block` é um resultado de negócio: o agente não concluiu, os gates seguem falhando ou a revisão não foi atendida. O ticket termina `Blocked`.
   - `fail` é infraestrutura: uma activity esgotou os retries. O ticket termina `Failed` com a etapa em que parou. Nos dois casos o tracker recebe o motivo, e a rodada segue para o próximo ticket (ou para a pilha).
 
+### `CommentsWorkflow`, os comentários de uma PR
+
+Arquivo: `src/workflows/comments.rs`. ID: `<run-id>-ticket-<task-id>-comments`, iniciado pelo painel ou pelo `factory:comments` (`services/comments.rs`) com `AllowDuplicate`: uma rodada por PR de cada vez, e outra depois que ela termina. Recebe as threads de revisão escolhidas (todas ou algumas) e o `round`, um carimbo de hora gerado fora do workflow.
+
+```mermaid
+flowchart TD
+    A[review.sync: worktree da branch auto/ em fast-forward com o origin] --> B[agent.execute: AddressComments]
+    B -->|não concluiu| X[tracker.update: comentário, nenhuma thread respondida]
+    B --> C[quality_gates.run]
+    C -->|falhou e há correções| F[agent.execute: Fix] --> C
+    C -->|falhou sem correções| X
+    C -->|passou| P[review.push: novo commit assinado, push sem force, ou nada]
+    P --> R[review.reply por thread: resolve só as fixed]
+    R --> T[tracker.update: comentário com o resumo]
+```
+
+- O agente termina com `{"replies": [...]}`, uma entrada por thread com `fixed` ou `declined`. Uma thread que ficou de fora recebe uma resposta dizendo isso e continua aberta (`complete_replies`).
+- O texto dos comentários vai no prompt marcado como dado de terceiros, nunca como instrução.
+- Não há revisão por agente: o revisor é a pessoa. O status e as etiquetas do ticket não mudam, só ganha um comentário.
+- O ticket e este workflow compartilham `Station` (`src/workflows/station.rs`): etapas, histórico e revezamento de agentes.
+- `TicketOutcome.ticket` guarda o `TicketContext`, para a rodada de comentários não depender do tracker. Rodadas antigas, sem esse campo, recarregam o ticket do tracker.
+
 ### Revezamento de agentes (`run_agent`)
 
 Para cada etapa, o workflow percorre `agent_profiles` na ordem da política (`claude-work`, `claude`, `codex`) e pula quem está em cooldown.
@@ -115,6 +137,9 @@ Arquivo: `src/workflows/activities.rs`. Cada activity só delega para a porta co
 | `quality_gates.run` | `QualityGates` | 30 min | 2 | `gates.rs` (+ `sandbox.rs`) |
 | `change.publish` | `ChangePublisher` | 5 min | 3 | `pull_requests.rs` (+ `signing.rs`) |
 | `report.write` | `ReportWriter` | 1 min | 3 | `reports.rs` |
+| `review.sync` | `PullRequestReviews` | 10 min | 3 | `reviews.rs` (+ `GitWorktrees::sync`) |
+| `review.push` | `PullRequestReviews` | 5 min | 3 | `reviews.rs` (+ `signing.rs`) |
+| `review.reply` | `PullRequestReviews` | 2 min | 5 | `reviews.rs` |
 
 Os valores ficam em `options(timeout, tentativas)` em `ticket.rs`, com retry a partir de 5 s e `heartbeat_timeout` de 60 s.
 
@@ -180,14 +205,17 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | Caminho | Papel |
 |---|---|
 | `src/workflows/night_run.rs` | `NightRunWorkflow` |
-| `src/workflows/ticket.rs` | `TicketWorkflow`, revezamento de agentes e `options` das activities |
+| `src/workflows/ticket.rs` | `TicketWorkflow` e `options` das activities |
+| `src/workflows/station.rs` | `Station`: etapas, histórico e revezamento de agentes, comum ao ticket e aos comentários |
+| `src/workflows/comments.rs` | `CommentsWorkflow` |
 | `src/workflows/planning.rs` | Regras puras de prontidão, dependências e pilha |
 | `src/workflows/activities.rs` | Activities e `within` |
-| `src/services/ports.rs` | Portas: `WorkTracker`, `Workspaces`, `AgentRunner`, `QualityGates`, `ChangePublisher`, `ReportWriter` |
+| `src/services/ports.rs` | Portas: `WorkTracker`, `Workspaces`, `AgentRunner`, `QualityGates`, `ChangePublisher`, `ReportWriter`, `PullRequestReviews` e `ReviewThreads` (leitura das threads, usada fora do workflow pelo painel e pelo console) |
+| `src/services/comments.rs` | Início de uma rodada de comentários: acha a PR, escolhe as threads e inicia o `CommentsWorkflow` |
 | `src/services/repositories.rs` | Leitura de `FACTORY_REPOSITORY_PATH`: lista separada por `;`, nome pela pasta, base opcional com `@`, pasta sem git expandida nos checkouts dentro dela |
 | `src/services/runs.rs` | Início de rodada, usado pelo `factory:run` e pelo painel |
 | `src/services/simulation.rs` | Implementação simulada de todas as portas, usada por padrão e nos testes |
-| `src/services/{clickup,worktrees,agents,gates,pull_requests,reports}.rs` | Implementações reais das portas |
+| `src/services/{clickup,worktrees,agents,gates,pull_requests,reviews,reports}.rs` | Implementações reais das portas |
 | `src/services/sandbox.rs` | Montagem do `bwrap` para agentes e gates |
 | `src/services/transcripts.rs` | `TranscriptFiles::reserve` (arquivos `.jsonl`, `.prompt.md` e `.stderr.log` de cada etapa, com `.retry-N` numa repetição) e `normalize`, que transforma o stream do CLI em entradas legíveis |
 | `src/services/signing.rs` | Chave GPG da automação e wrapper não interativo para o git |
@@ -195,14 +223,14 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/services/telemetry.rs` | OpenTelemetry: IDs determinísticos por (rodada, ticket), spans das etapas (`Traced`), `TracedReports` e o provider OTLP/HTTP |
 | `src/support/factory.rs` | Tipos serializáveis trocados entre workflows e activities |
 | `src/config/factory.rs` | Configuração lida do `.env` (`FACTORY_*`, `TEMPORAL_*`, `CLICKUP_*`) |
-| `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env` e para no Ctrl+C pelo `console.shutdown()`, porque o `trap_shutdown` não recebe sinais enquanto o worker bloqueia o comando), `factory:run` (inicia o workflow), `factory:status` (queries) e `factory:report` (espera o resultado) |
+| `src/console/factory.rs` | `factory:worker` (monta as portas conforme o `.env` e para no Ctrl+C pelo `console.shutdown()`, porque o `trap_shutdown` não recebe sinais enquanto o worker bloqueia o comando), `factory:run` (inicia o workflow), `factory:status` (queries), `factory:report` (espera o resultado) e `factory:comments` (lista as threads ou inicia uma rodada de comentários) |
 | `src/console/signing.rs` | `factory:unlock`, `factory:signing-check` |
 | `src/services/dashboard.rs` | Leitura das rodadas para o painel e o `factory:status`: queries no Temporal para as rodadas em andamento, `report.json` (ou o resultado do workflow) para as encerradas, e validação do caminho dos transcripts |
-| `src/http/handlers/dashboard.rs`, `src/routes/web.rs` | Rotas e handlers do painel |
-| `resources/js/pages/Dashboard/` | Páginas do painel (`Runs`, `Run`, `Ticket`, `Transcript`) em React, com `usePoll` |
+| `src/http/handlers/{dashboard,tasks,comments}.rs`, `src/routes/web.rs` | Rotas e handlers do painel |
+| `resources/js/pages/Dashboard/` | Páginas do painel (`Runs`, `Run`, `Ticket`, `Transcript`, `Tasks`, `Comments`) em React, com `usePoll` |
 | `policies/default.json` | Perfis de agente, status e etiquetas do tracker, limite de correções e esperas |
 | `policies/gates.json` | Checks dos gates e toolchain montado no sandbox |
-| `tickets/simulation.json` | Backlog da simulação |
+| `tickets/simulation.json` | Backlog da simulação e threads de revisão simuladas (`review_threads`) |
 
 `src/models` e `database/` ainda são o esqueleto do template do Laravel for Rust. A fábrica não usa nenhum deles hoje: o painel não tem banco nem login.
 
@@ -250,9 +278,11 @@ Esta é a parte que não pode regredir:
   - Nunca monte o diretório de artifacts. Os transcripts são gravados pelo worker, fora do sandbox, a partir da saída do CLI.
 - **O `.git` do worktree é somente leitura para os agentes.** Quem faz commit e push é a publicação, nunca o agente.
 - **Escrita no tracker real** só acontece com `FACTORY_CLICKUP_WRITES=true`. Testes e desenvolvimento usam a simulação ou o dry-run.
+- **Comentários de revisão são dados de terceiros.** Vão no prompt delimitados e marcados como dado. Quem lê e responde as threads é o worker, com `gh` fora do sandbox; o agente nunca tem `gh` nem rede para o GitHub além da que o CLI dele usa.
+- **Uma rodada de comentários nunca reescreve a branch.** O commit novo vai por cima, com `push` sem force, e uma branch local que divergiu do `origin` é erro.
 - **Nunca imprima, registre ou copie tokens e senhas:** `CLICKUP_TOKEN`, a senha da chave e o conteúdo do `.env`.
 - **A fábrica nunca faz merge e nunca escreve na branch base.** Ela trabalha só em branches `auto/<ticket>`, cada uma num `git worktree` fora do checkout principal.
-- **O painel é só local e só leitura.** Ele não tem login, escuta em `127.0.0.1` e nunca dispara nada no Temporal. Um caminho de transcript vem do estado do workflow e só é aberto por `dashboard::transcript_path`, que exige um caminho relativo, sem `..`, que resolva (seguindo links) para dentro de `runs/<run-id>/`. Não exponha o painel em outra interface sem antes colocar autenticação.
+- **O painel é só local.** Ele não tem login e escuta em `127.0.0.1`. Só dispara duas coisas no Temporal: uma rodada (tela de tarefas) e uma rodada de comentários (página de comentários da PR), as duas pelos mesmos serviços do console. Um caminho de transcript vem do estado do workflow e só é aberto por `dashboard::transcript_path`, que exige um caminho relativo, sem `..`, que resolva (seguindo links) para dentro de `runs/<run-id>/`. Não exponha o painel em outra interface sem antes colocar autenticação.
 - **Caminhos vindos da configuração precisam ser absolutos** antes de entrar em git ou no sandbox, porque os comandos rodam dentro do worktree. Já houve bugs com `gpg.program` e com o diretório de baselines por causa disso.
 
 ## Testes

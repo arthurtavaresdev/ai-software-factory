@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use crate::support::factory::{
-    AgentOutcome, AgentRequest, GateReport, GateRequest, PublishRequest, PublishedChange, RunReport, TrackerUpdate,
-    WorkItem, Workspace, WorkspaceRequest,
+    AgentOutcome, AgentRequest, GateReport, GateRequest, PublishRequest, PublishedChange, PushRequest, ReplyRequest,
+    ReviewThread, RunReport, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
 };
 
 pub type PortResult<T> = anyhow::Result<T>;
@@ -36,4 +36,20 @@ pub trait ChangePublisher: Send + Sync {
 #[async_trait]
 pub trait ReportWriter: Send + Sync {
     async fn write(&self, report: RunReport) -> PortResult<String>;
+}
+
+/// Reads the unresolved review threads of a pull request, for the panel and the console to pick from.
+#[async_trait]
+pub trait ReviewThreads: Send + Sync {
+    async fn threads(&self, pr_url: &str, task_id: &str) -> PortResult<Vec<ReviewThread>>;
+}
+
+/// What a comments round does to an open pull request: bring its worktree up to date with the remote
+/// branch, push the fix as a new signed commit and answer each thread.
+#[async_trait]
+pub trait PullRequestReviews: Send + Sync {
+    async fn sync(&self, request: WorkspaceRequest) -> PortResult<Workspace>;
+    /// The new commit, or `None` when the round changed no code.
+    async fn push(&self, request: PushRequest) -> PortResult<Option<String>>;
+    async fn reply(&self, request: ReplyRequest) -> PortResult<()>;
 }

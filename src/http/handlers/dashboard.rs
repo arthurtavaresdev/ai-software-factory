@@ -31,3 +31,14 @@ pub async fn transcript(Params((run_id, task_id, step)): Params<(String, String,
         .ok_or_else(|| laravel::abort(404))?;
     Ok(inertia::render("Dashboard/Transcript", view))
 }
+
+pub async fn comments_transcript(
+    Params((run_id, task_id, step)): Params<(String, String, u32)>,
+) -> laravel::Result<Page> {
+    let dashboard = Dashboard::from_config().await;
+    let view = dashboard
+        .comments_transcript(&run_id, &task_id, step)
+        .await
+        .ok_or_else(|| laravel::abort(404))?;
+    Ok(inertia::render("Dashboard/Transcript", view))
+}

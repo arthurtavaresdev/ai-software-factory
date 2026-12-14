@@ -111,10 +111,17 @@ impl Checkout {
     }
 
     fn process<const N: usize>(&self, args: [&str; N]) -> Process {
+        git_process(&self.path, args)
+    }
+}
+
+/// Git run in `directory`, with no hooks and only `PATH` and `HOME` from the worker's environment.
+fn git_process<const N: usize>(directory: &Path, args: [&str; N]) -> Process {
+    {
         let mut command = vec![
             "git".to_owned(),
             "-C".to_owned(),
-            self.path.display().to_string(),
+            directory.display().to_string(),
             "-c".to_owned(),
             "core.hooksPath=/dev/null".to_owned(),
         ];
@@ -134,6 +141,17 @@ impl Checkout {
     }
 }
 
+async fn git_in<const N: usize>(directory: &Path, args: [&str; N]) -> anyhow::Result<String> {
+    let result = git_process(directory, args)
+        .run()
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if !result.successful() {
+        bail!("git {} falhou: {}", args.join(" "), result.error_output().trim());
+    }
+    Ok(result.output().trim().to_owned())
+}
+
 #[async_trait]
 impl Workspaces for GitWorktrees {
     async fn prepare(&self, request: WorkspaceRequest) -> PortResult<Workspace> {
@@ -151,28 +169,103 @@ impl Workspaces for GitWorktrees {
             );
         };
 
+        let path = self
+            .worktree_for(checkout, &request.run_id, &branch, &base_commit)
+            .await?;
+
+        Ok(Workspace {
+            path: path.display().to_string(),
+            branch,
+            base_branch,
+            base_commit,
+        })
+    }
+}
+
+impl GitWorktrees {
+    /// The worktree of the branch, reused if it is checked out somewhere, or else added under the run,
+    /// creating the branch at `start` when it does not exist yet.
+    async fn worktree_for(
+        &self,
+        checkout: &Checkout,
+        run_id: &str,
+        branch: &str,
+        start: &str,
+    ) -> anyhow::Result<PathBuf> {
         checkout.git(["worktree", "prune"]).await?;
-        let path = match checkout.checked_out_at(&branch).await? {
+        match checkout.checked_out_at(branch).await? {
             Some(path) if path == checkout.path => {
                 bail!(
                     "A branch {branch} está em uso no checkout principal de {}",
                     path.display()
                 )
             }
-            Some(path) => path,
+            Some(path) => Ok(path),
             None => {
-                let path = self.root.join(&request.run_id).join(branch.trim_start_matches("auto/"));
+                let path = self.root.join(run_id).join(branch.trim_start_matches("auto/"));
                 let target = path.display().to_string();
                 if checkout.commit_of(&format!("refs/heads/{branch}")).await?.is_some() {
-                    checkout.git(["worktree", "add", &target, &branch]).await?;
+                    checkout.git(["worktree", "add", &target, branch]).await?;
                 } else {
-                    checkout
-                        .git(["worktree", "add", "-b", &branch, &target, &base_commit])
-                        .await?;
+                    checkout.git(["worktree", "add", "-b", branch, &target, start]).await?;
                 }
-                path
+                Ok(path)
             }
+        }
+    }
+
+    /// The worktree of a branch the factory already pushed, brought up to date with `origin`: work left
+    /// behind by an earlier round that did not finish is discarded, and the branch is fast-forwarded. A
+    /// local branch that diverged from the remote one is an error, because someone rewrote it.
+    pub async fn sync(&self, request: &WorkspaceRequest) -> anyhow::Result<Workspace> {
+        let checkout = self.checkout_for(request)?;
+        let branch = request.ticket.item.branch_name();
+        let base_branch = request
+            .base_branch
+            .clone()
+            .unwrap_or_else(|| checkout.base_branch.clone());
+
+        let remote = format!("refs/remotes/origin/{branch}");
+        checkout
+            .git(["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:{remote}")])
+            .await
+            .with_context(|| {
+                format!(
+                    "não foi possível buscar a branch {branch} no origin de {}",
+                    checkout.name
+                )
+            })?;
+        let remote_base = format!("refs/remotes/origin/{base_branch}");
+        let _ = checkout
+            .git([
+                "fetch",
+                "--quiet",
+                "origin",
+                &format!("+refs/heads/{base_branch}:{remote_base}"),
+            ])
+            .await;
+
+        let path = self.worktree_for(checkout, &request.run_id, &branch, &remote).await?;
+        if !git_in(&path, ["status", "--porcelain"]).await?.is_empty() {
+            git_in(&path, ["reset", "--quiet", "--hard", "HEAD"]).await?;
+            git_in(&path, ["clean", "--quiet", "-fd"]).await?;
+        }
+        git_in(&path, ["merge", "--quiet", "--ff-only", &remote])
+            .await
+            .with_context(|| format!("a branch {branch} local divergiu da do origin"))?;
+
+        let base_ref = match checkout.commit_of(&remote_base).await? {
+            Some(_) => remote_base,
+            None => base_branch.clone(),
         };
+        let base_commit = git_in(&path, ["merge-base", &base_ref, "HEAD"])
+            .await
+            .with_context(|| {
+                format!(
+                    "a branch base {base_branch} não existe no repositório {}",
+                    checkout.name
+                )
+            })?;
 
         Ok(Workspace {
             path: path.display().to_string(),

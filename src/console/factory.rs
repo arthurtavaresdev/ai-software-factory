@@ -9,12 +9,14 @@ use temporalio_sdk::{Runtime, Worker};
 use crate::config::factory::{ClickUp as ClickUpConfig, Factory, Signing, Temporal};
 use crate::services::agents::CliAgents;
 use crate::services::clickup::ClickUp;
+use crate::services::comments::{self as comment_rounds, Selection};
 use crate::services::dashboard::Dashboard;
 use crate::services::gates::{GateConfig, SandboxedGates};
-use crate::services::ports::{AgentRunner, ChangePublisher, QualityGates, WorkTracker, Workspaces};
+use crate::services::ports::{AgentRunner, ChangePublisher, PullRequestReviews, QualityGates, WorkTracker, Workspaces};
 use crate::services::pull_requests::GitHubPublisher;
 use crate::services::reports::MarkdownReports;
 use crate::services::repositories;
+use crate::services::reviews::GitHubReviews;
 use crate::services::runs::{self, Started};
 use crate::services::signing::SigningKey;
 use crate::services::simulation::Simulation;
@@ -60,18 +62,19 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
         &factory.base_branch,
     )
     .map_err(failure)?;
-    let repository_names = worktrees.as_ref().map(GitWorktrees::names);
+    let worktrees = worktrees.map(Arc::new);
+    let repository_names = worktrees.as_deref().map(GitWorktrees::names);
     let repository = repository_names.as_ref();
-    let workspaces: Arc<dyn Workspaces> = match worktrees {
-        Some(worktrees) => Arc::new(worktrees),
+    let workspaces: Arc<dyn Workspaces> = match &worktrees {
+        Some(worktrees) => worktrees.clone(),
         None => simulation.clone(),
     };
-    let publisher: Arc<dyn ChangePublisher> = if factory.pull_requests {
-        if repository.is_none() {
+    let (publisher, reviews): (Arc<dyn ChangePublisher>, Arc<dyn PullRequestReviews>) = if factory.pull_requests {
+        let Some(worktrees) = &worktrees else {
             return Err(laravel::Error::msg(
                 "FACTORY_PULL_REQUESTS exige FACTORY_REPOSITORY_PATH",
             ));
-        }
+        };
         let signing = config.section::<Signing>();
         let (Some(home), Some(fingerprint)) = (&signing.gnupg_home, &signing.fingerprint) else {
             return Err(laravel::Error::msg(
@@ -80,16 +83,13 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
         };
         let key = SigningKey::new(home, fingerprint).map_err(failure)?;
         key.check().await.map_err(failure)?;
-        Arc::new(
-            GitHubPublisher::new(
-                key,
-                &PathBuf::from(&factory.artifacts_path).join("signing"),
-                &factory.gh_path,
-            )
-            .map_err(failure)?,
+        let wrappers = PathBuf::from(&factory.artifacts_path).join("signing");
+        (
+            Arc::new(GitHubPublisher::new(key.clone(), &wrappers, &factory.gh_path).map_err(failure)?),
+            Arc::new(GitHubReviews::new(worktrees.clone(), key, &wrappers, &factory.gh_path).map_err(failure)?),
         )
     } else {
-        simulation.clone()
+        (simulation.clone(), simulation.clone())
     };
     let agents: Arc<dyn AgentRunner> = match factory.agents.as_str() {
         "cli" if repository.is_none() => {
@@ -133,6 +133,7 @@ pub async fn worker(console: &mut Console) -> laravel::Result<u8> {
             }),
             telemetry::tracer(),
         )),
+        reviews,
         context: laravel::context::Context::current(),
     };
 
@@ -230,6 +231,90 @@ pub async fn run(
         Started::AlreadyExists(run_id) => {
             console.error(format!(
                 "A rodada {run_id} já existe. Use `laravel factory:status {run_id}`."
+            ));
+            Ok(1)
+        }
+    }
+}
+
+/// List the open review threads of a pull request the factory opened, or start a round that answers them.
+#[command("factory:comments")]
+pub async fn comments(
+    /// Link of the pull request, as shown in the panel.
+    pr_url: String,
+    /// Id of a review thread to answer. Repeat to add more.
+    #[arg(long = "thread")]
+    threads: Vec<String>,
+    /// Answer every open review thread.
+    #[arg(long)]
+    all: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let config = laravel::config();
+    let temporal_config = config.section::<Temporal>();
+    let selection = match (all, threads.is_empty()) {
+        (true, false) => {
+            console.error("Use --all ou --thread, não os dois.");
+            return Ok(1);
+        }
+        (true, true) => Some(Selection::All),
+        (false, false) => Some(Selection::Threads(threads)),
+        (false, true) => None,
+    };
+
+    let dashboard = Dashboard::from_config().await;
+    let pull_request = comment_rounds::pull_request_by_url(&dashboard, &pr_url)
+        .await
+        .map_err(failure)?;
+    let open = comment_rounds::threads_reader()
+        .map_err(failure)?
+        .threads(&pull_request.url, &pull_request.task_id)
+        .await
+        .map_err(failure)?;
+
+    let Some(selection) = selection else {
+        if open.is_empty() {
+            console.info("Nenhuma thread de revisão aberta nesta pull request.");
+            return Ok(0);
+        }
+        console.line(format!("Threads abertas em {}:", pull_request.url));
+        for thread in &open {
+            let location = match (&thread.path, thread.line) {
+                (Some(path), Some(line)) => format!("{path}:{line}"),
+                (Some(path), None) => path.clone(),
+                _ => "geral".to_owned(),
+            };
+            let first = thread.comments.first();
+            console.line(format!(
+                "  {}  {location}{}\n      {}: {}",
+                thread.id,
+                if thread.outdated { " (desatualizada)" } else { "" },
+                first.map(|c| c.author.as_str()).unwrap_or("?"),
+                first
+                    .and_then(|c| c.body.lines().find(|l| !l.trim().is_empty()))
+                    .unwrap_or_default()
+            ));
+        }
+        console.line("Use --thread <id> (repetível) ou --all para iniciar a rodada.");
+        return Ok(0);
+    };
+
+    let picked = comment_rounds::pick(open, &selection).map_err(failure)?;
+    let count = picked.len();
+    match comment_rounds::start(pull_request, picked).await.map_err(failure)? {
+        Started::New(workflow_id) => {
+            console.success(format!(
+                "Rodada de comentários iniciada com {count} thread(s): {workflow_id}"
+            ));
+            console.line(format!(
+                "Temporal UI: {}/namespaces/{}/workflows/{workflow_id}",
+                temporal_config.ui_url, temporal_config.namespace
+            ));
+            Ok(0)
+        }
+        Started::AlreadyExists(workflow_id) => {
+            console.error(format!(
+                "Já há uma rodada de comentários em andamento nesta pull request: {workflow_id}"
             ));
             Ok(1)
         }

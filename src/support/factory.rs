@@ -189,6 +189,9 @@ pub struct TicketOutcome {
     pub started_at: u64,
     #[serde(default)]
     pub finished_at: u64,
+    /// The ticket as it was developed, so a later comments round has its context without the tracker.
+    #[serde(default)]
+    pub ticket: Option<TicketContext>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -228,6 +231,8 @@ pub enum StepKind {
     Review,
     QualityGates,
     Publish,
+    AddressComments,
+    Reply,
 }
 
 impl From<AgentRole> for StepKind {
@@ -236,6 +241,7 @@ impl From<AgentRole> for StepKind {
             AgentRole::Implement => Self::Implement,
             AgentRole::Fix => Self::Fix,
             AgentRole::Review => Self::Review,
+            AgentRole::AddressComments => Self::AddressComments,
         }
     }
 }
@@ -320,6 +326,7 @@ pub enum AgentRole {
     Implement,
     Fix,
     Review,
+    AddressComments,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +358,12 @@ pub struct AgentRequest {
     pub diagnostics: Option<String>,
     #[serde(default)]
     pub step: u32,
+    /// The review threads the agent answers, for `AddressComments`.
+    #[serde(default)]
+    pub threads: Vec<ReviewThread>,
+    /// The comments round the step belongs to, which keeps its transcripts apart from the ticket's.
+    #[serde(default)]
+    pub round: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -388,6 +401,9 @@ pub struct AgentOutcome {
     /// Path of the raw transcript, relative to the artifacts directory.
     #[serde(default)]
     pub transcript: Option<String>,
+    /// The answer to each review thread, for `AddressComments`.
+    #[serde(default)]
+    pub replies: Vec<ThreadReply>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,4 +473,95 @@ pub struct GateRequest {
     pub workspace: Workspace,
     #[serde(default)]
     pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadComment {
+    pub author: String,
+    pub body: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// An unresolved review thread of a pull request: the only kind of comment GitHub lets us resolve.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewThread {
+    pub id: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub outdated: bool,
+    #[serde(default)]
+    pub comments: Vec<ThreadComment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyAction {
+    Fixed,
+    Declined,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadReply {
+    pub thread_id: String,
+    pub action: ReplyAction,
+    pub reply: String,
+}
+
+/// A round of answering the review threads someone picked on a pull request the factory opened.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommentsRequest {
+    pub run_id: String,
+    pub round: String,
+    pub ticket: TicketContext,
+    pub policy: RunPolicy,
+    pub pr_url: String,
+    pub base_branch: String,
+    pub threads: Vec<ReviewThread>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommentsOutcome {
+    pub run_id: String,
+    pub round: String,
+    pub task_id: String,
+    pub pr_url: String,
+    pub status: TicketStatus,
+    pub summary: String,
+    pub commit: Option<String>,
+    pub replies: Vec<ThreadReply>,
+    pub test_summary: Option<String>,
+    pub corrections_used: u32,
+    pub steps: Vec<TicketStep>,
+    pub started_at: u64,
+    pub finished_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushRequest {
+    pub run_id: String,
+    pub round: String,
+    pub ticket: TicketContext,
+    pub workspace: Workspace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyRequest {
+    pub run_id: String,
+    pub round: String,
+    pub task_id: String,
+    pub pr_url: String,
+    pub thread_id: String,
+    pub body: String,
+    pub resolve: bool,
+}
+
+impl ReplyRequest {
+    /// Hidden in the reply so a repeated activity finds the answer it already posted.
+    pub fn marker(&self) -> String {
+        format!("<!-- factory:{}:{} -->", self.round, self.thread_id)
+    }
 }

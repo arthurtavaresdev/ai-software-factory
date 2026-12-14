@@ -92,6 +92,9 @@ laravel factory:run --task https://app.clickup.com/t/sim-epic
 laravel factory:run --task <link> --stack   # sequência, cada branch sobre a anterior
 laravel factory:status <run-id>      # etapa de cada ticket e agente em uso
 laravel factory:report <run-id>      # espera o fim e imprime o relatório
+laravel factory:comments <link-da-pr>            # lista as threads de revisão abertas
+laravel factory:comments <link-da-pr> --all      # agente trata todas
+laravel factory:comments <link-da-pr> --thread <id> --thread <id>   # só as escolhidas
 ```
 
 Repita `--task` para incluir outras tarefas. Use `--run-id` para escolher o identificador. Um ID já usado é recusado. Se o worker parar no meio da rodada, basta iniciá-lo de novo: o Temporal retoma do ponto em que parou. O histórico fica no volume `temporal-data`.
@@ -144,7 +147,7 @@ O painel mostra as rodadas, o ticket e a etapa em andamento, qual agente está t
 - **Temporal:** cada rodada, e cada ticket que chegou a rodar, tem um link para o seu workflow na UI do Temporal, montado a partir de `TEMPORAL_UI_URL` e `TEMPORAL_NAMESPACE`.
 - **Transcripts:** lidos de `FACTORY_ARTIFACTS_PATH/runs/<run-id>/transcripts/`. O painel só abre arquivos dentro do diretório da própria rodada.
 
-**O painel não tem login.** Ele mostra código, diffs e saídas de comando do repositório-alvo, então escuta só em `127.0.0.1` (o padrão do `laravel serve`). Não defina `SERVER_HOST=0.0.0.0` nem o exponha por proxy. Ele não usa banco: com `SESSION_DRIVER=cookie` e `CACHE_STORE=memory` (o padrão do `.env.example`), a web sobe sem o Postgres. O `APP_KEY` precisa estar preenchido (`laravel key:generate`), porque a sessão em cookie é cifrada.
+**O painel não tem login.** Além de ler, ele inicia rodadas (tela de tarefas) e rodadas de comentários (página de comentários da PR). Ele mostra código, diffs e saídas de comando do repositório-alvo, então escuta só em `127.0.0.1` (o padrão do `laravel serve`). Não defina `SERVER_HOST=0.0.0.0` nem o exponha por proxy. Ele não usa banco: com `SESSION_DRIVER=cookie` e `CACHE_STORE=memory` (o padrão do `.env.example`), a web sobe sem o Postgres. O `APP_KEY` precisa estar preenchido (`laravel key:generate`), porque a sessão em cookie é cifrada.
 
 ## Configuração
 
@@ -281,7 +284,7 @@ Depois de alterar os UIDs, exporte a chave de novo, apague a entrada antiga no G
 
 ## Iniciar pelo painel
 
-A tela **Minhas tarefas** (`/tasks`) lista as tarefas abertas atribuídas ao dono do `CLICKUP_TOKEN` na sprint vigente de cada pasta de `CLICKUP_SPRINT_FOLDERS`. A sprint vigente é a lista da pasta cujas datas de início e fim contêm agora. Marque as tarefas, escolha "Em pilha" se quiser, e clique em **Iniciar trabalho**: o painel inicia a mesma rodada do `factory:run` e abre a página dela. O worker precisa estar rodando.
+A tela **Minhas tarefas** (`/tasks`) lista as tarefas abertas atribuídas ao dono do `CLICKUP_TOKEN` na sprint vigente de cada pasta de `CLICKUP_SPRINT_FOLDERS`. A sprint vigente é a lista da pasta cujas datas de início e fim contêm agora. Marque as tarefas, escolha "Em pilha" se quiser, e clique em **Iniciar trabalho**: o painel inicia a mesma rodada do `factory:run` e abre a página dela. O worker precisa estar rodando. A coluna **Rodadas** mostra as últimas rodadas de que cada tarefa participou, com o status dela em cada uma e link para a página do ticket na rodada; uma tarefa com PR aberta pela fábrica ganha o selo "PR aberta" e o link **Comentários**.
 
 ## Worktrees e pilha
 
@@ -367,17 +370,34 @@ Com `FACTORY_PULL_REQUESTS=true`, o ticket só vai para `ready for review` depoi
 
 Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma alteração no worktree, a publicação falha e o ticket fica bloqueado. O `gh` usa o login da sua conta (`gh auth status`).
 
+## Resolver comentários da revisão
+
+Numa PR aberta pela fábrica, um agente pode tratar os comentários dos revisores. Pelo painel, abra **Comentários** no card da PR, na linha da tarefa em **Minhas tarefas** (`/tasks`, onde a tarefa com PR da fábrica ganha o selo "PR aberta") ou em **Resolver comentários da revisão** na página do ticket, marque as threads, ou **Selecionar todos**, e clique em **Resolver selecionados**. Pelo console, `laravel factory:comments <link-da-pr>` lista as threads abertas com o id de cada uma; `--thread <id>` (repetível) ou `--all` inicia a rodada.
+
+Só entram threads de revisão (comentários de linha) não resolvidas, as únicas que o GitHub deixa resolver. A rodada é o `CommentsWorkflow`:
+
+1. traz o worktree da branch `auto/<id>` para o estado do `origin` (descarta sobras de uma rodada anterior que não terminou e faz fast-forward; uma branch local que divergiu do remoto é erro);
+2. o agente recebe o ticket, o diff da PR e as threads escolhidas, corrige o que procede e, para cada thread, responde `fixed` ou `declined` com uma justificativa;
+3. os quality gates rodam de novo, com correções dentro de `max_corrections`;
+4. a mudança sobe como **um novo commit assinado por cima** (`FEAT-123: ajustes da revisão`), com `push` sem force: o revisor vê só o que mudou desde a revisão. Se a branch andou no `origin` durante a rodada, o push é recusado;
+5. cada thread recebe a resposta do agente. Só as `fixed` são resolvidas; as `declined` ficam abertas para a pessoa decidir;
+6. o ticket recebe um comentário no ClickUp com o resumo, sem mudar status nem etiquetas.
+
+Se o agente não concluir ou os gates seguirem falhando, nenhuma thread é respondida e nada é enviado. Só uma rodada por PR roda de cada vez. A página de comentários mostra a última rodada, com as etapas, os transcripts e as respostas dadas. Com `FACTORY_PULL_REQUESTS=false`, as threads vêm de `review_threads` em `tickets/simulation.json`.
+
 `policies/default.json` define a ordem dos perfis, os status e etiquetas do ClickUp, o limite de correções e a espera por limite de uso.
 
 ## Estrutura
 
 | Caminho | Conteúdo |
 |---|---|
-| `src/workflows/` | `NightRunWorkflow`, `TicketWorkflow`, planejamento e activities do Temporal |
+| `src/workflows/` | `NightRunWorkflow`, `TicketWorkflow`, `CommentsWorkflow`, planejamento e activities do Temporal |
 | `src/services/ports.rs` | Interfaces de ClickUp, workspace, agentes, quality gates, publicação e relatório |
 | `src/services/worktrees.rs` | Um `git worktree` por ticket, no repositório do ticket, com base configurável para a pilha |
 | `src/services/repositories.rs` | Leitura de `FACTORY_REPOSITORY_PATH` (lista separada por `;`, base opcional com `@`) |
 | `src/services/pull_requests.rs` | Commit assinado, push e PR no GitHub com o template do repositório |
+| `src/services/reviews.rs` | Threads de revisão no GitHub: leitura, novo commit assinado, resposta e resolução |
+| `src/services/comments.rs` | Início de uma rodada de comentários, usado pelo painel e pelo `factory:comments` |
 | `src/services/agents.rs` | Claude Code e Codex headless, prompts, leitura do resultado e do uso, transcript ao vivo |
 | `src/services/transcripts.rs` | Arquivos de transcript por etapa e leitura do stream do Claude e do Codex em entradas legíveis |
 | `src/services/gates.rs` | Quality gates offline em sandbox, com comparação contra a base |
@@ -397,4 +417,4 @@ Se a PR da branch já existe, ela é atualizada em vez de duplicada. Sem nenhuma
 cargo test
 ```
 
-`tests/dashboard.rs` monta um diretório de artifacts temporário e testa as páginas do painel, inclusive a recusa de transcripts fora da rodada; o frontend é checado com `npm run types:check` e `npm run check`. `tests/factory_workflows.rs` sobe um servidor Temporal local por teste (o SDK baixa o binário na primeira execução) e roda os workflows com portas falsas. `tests/planning.rs` cobre as regras de planejamento, inclusive as da pilha. `tests/worktrees.rs` cria repositórios git temporários para validar os worktrees.
+`tests/dashboard.rs` monta um diretório de artifacts temporário e testa as páginas do painel, inclusive a recusa de transcripts fora da rodada; o frontend é checado com `npm run types:check` e `npm run check`. `tests/factory_workflows.rs` sobe um servidor Temporal local por teste (o SDK baixa o binário na primeira execução) e roda os workflows com portas falsas. `tests/planning.rs` cobre as regras de planejamento, inclusive as da pilha. `tests/worktrees.rs` cria repositórios git temporários para validar os worktrees. `tests/reviews.rs` faz o mesmo com um `gh` falso e uma chave GPG descartável para validar a rodada de comentários.

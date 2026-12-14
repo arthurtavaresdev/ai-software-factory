@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use laravel::inertia::{self, Page, props};
@@ -7,6 +8,7 @@ use serde::Serialize;
 
 use crate::config::factory::{ClickUp as ClickUpConfig, Factory};
 use crate::services::clickup::{ClickUp, OpenTask};
+use crate::services::dashboard::{Dashboard, TaskRun};
 use crate::services::repositories;
 use crate::services::runs::{self, Started};
 use crate::support::factory::RunPolicy;
@@ -17,12 +19,23 @@ struct PickableTask {
     task: OpenTask,
     ready: bool,
     done: bool,
+    pull_request: Option<TaskPullRequest>,
+    runs: Vec<TaskRun>,
     subtasks: Vec<PickableTask>,
+}
+
+/// The open pull request the factory made for the task, with its comments page in the panel.
+#[derive(Debug, Clone, Serialize)]
+struct TaskPullRequest {
+    url: String,
+    comments_url: String,
 }
 
 struct Statuses {
     ready: Vec<String>,
     done: Vec<String>,
+    pull_requests: BTreeMap<String, TaskPullRequest>,
+    runs: BTreeMap<String, Vec<TaskRun>>,
 }
 
 impl Statuses {
@@ -35,6 +48,8 @@ impl Statuses {
         PickableTask {
             ready: self.ready.contains(&status),
             done: self.done.contains(&status),
+            pull_request: self.pull_requests.get(&task.id).cloned(),
+            runs: self.runs.get(&task.id).cloned().unwrap_or_default(),
             subtasks,
             task,
         }
@@ -87,9 +102,12 @@ async fn open_tasks() -> anyhow::Result<Vec<PickableTask>> {
         .ok_or_else(|| anyhow::anyhow!("CLICKUP_TOKEN não configurado"))?;
     let policy: RunPolicy = serde_json::from_str(&tokio::fs::read_to_string(&factory.policy_path).await?)?;
     let lowercase = |statuses: &[String]| statuses.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
+    let dashboard = Dashboard::from_config().await;
     let statuses = Statuses {
         ready: lowercase(&policy.statuses.ready_for_development),
         done: lowercase(&policy.statuses.done),
+        pull_requests: pull_requests(&dashboard).await,
+        runs: dashboard.task_runs().await,
     };
 
     let folders: Vec<String> = clickup
@@ -114,6 +132,18 @@ async fn open_tasks() -> anyhow::Result<Vec<PickableTask>> {
         .map(|task| statuses.pickable(task))
         .filter(|task| !task.done)
         .collect())
+}
+
+/// The newest open pull request of each task, among those the panel lists from the runs.
+async fn pull_requests(dashboard: &Dashboard) -> BTreeMap<String, TaskPullRequest> {
+    let mut by_task = BTreeMap::new();
+    for pr in dashboard.overview().await.pull_requests {
+        by_task.entry(pr.task_id.clone()).or_insert_with(|| TaskPullRequest {
+            comments_url: format!("/runs/{}/tickets/{}/comments", pr.run_id, pr.task_id),
+            url: pr.url,
+        });
+    }
+    by_task
 }
 
 #[laravel::input]

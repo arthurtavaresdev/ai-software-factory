@@ -76,8 +76,9 @@ fn activities(reports: Arc<dyn ReportWriter>) -> FactoryActivities {
         workspaces: simulation.clone(),
         agents: simulation.clone(),
         gates: simulation.clone(),
-        publisher: simulation,
+        publisher: simulation.clone(),
         reports,
+        reviews: simulation,
         context: None,
     }
 }
@@ -125,6 +126,8 @@ fn agent_request(step: u32) -> AgentRequest {
         handoff: vec!["SEGREDO-HANDOFF".to_owned()],
         diagnostics: Some("SEGREDO-DIAGNOSTICO".to_owned()),
         step,
+        threads: Vec::new(),
+        round: None,
     }
 }
 
@@ -146,6 +149,7 @@ fn outcome(started_at: u64, finished_at: u64) -> TicketOutcome {
         findings: Vec::new(),
         started_at,
         finished_at,
+        ticket: None,
     }
 }
 

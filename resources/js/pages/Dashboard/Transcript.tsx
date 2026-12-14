@@ -12,6 +12,7 @@ import type { EntryKind, TicketStep, TranscriptEntry } from '@/types/factory';
 interface Props {
     run_id: string;
     task_id: string;
+    comments: boolean;
     display_id: string;
     name: string;
     step: TicketStep;
@@ -56,6 +57,9 @@ export default function Transcript(props: Props) {
             crumbs={[
                 { label: run_id, href: `/runs/${run_id}` },
                 { label: display_id, href: `/runs/${run_id}/tickets/${task_id}` },
+                ...(props.comments
+                    ? [{ label: 'Comentários da revisão', href: `/runs/${run_id}/tickets/${task_id}/comments` }]
+                    : []),
                 { label: `#${step.index} ${stepKindLabel[step.kind]}` },
             ]}
         >

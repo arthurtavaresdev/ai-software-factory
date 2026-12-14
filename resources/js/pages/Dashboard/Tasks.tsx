@@ -1,11 +1,11 @@
-import { Deferred, useForm } from '@inertiajs/react';
+import { Deferred, Link, useForm } from '@inertiajs/react';
 import { Fragment, useMemo, useState } from 'react';
 
-import { Badge } from '@/components/Badge';
+import { Badge, type Tone } from '@/components/Badge';
 import { Card, Empty } from '@/components/Card';
 import { DashboardLayout, External } from '@/layouts/Dashboard';
-import { formatTime } from '@/lib/format';
-import type { OpenTask, TaskListing } from '@/types/factory';
+import { formatTime, ticketStatusLabel } from '@/lib/format';
+import type { OpenTask, TaskListing, TaskRun } from '@/types/factory';
 
 interface Props {
     repositories: string[];
@@ -167,6 +167,7 @@ function Picker({ listing, repositories }: { listing: TaskListing; repositories:
                                 <th className="px-5 py-2 font-medium">Squad</th>
                                 <th className="px-5 py-2 font-medium">Sprint</th>
                                 <th className="px-5 py-2 font-medium">Repositório</th>
+                                <th className="px-5 py-2 font-medium">Rodadas</th>
                                 <th className="px-5 py-2 font-medium">Atualizada</th>
                             </tr>
                         </thead>
@@ -274,6 +275,19 @@ function Row({
                     <span className="text-xs text-zinc-500 tabular-nums dark:text-zinc-400">{task.display_id}</span>
                     <External href={task.url}>{task.name}</External>
                     {!nested && task.parent_id && <Badge>subtarefa</Badge>}
+                    {task.pull_request && (
+                        <>
+                            <External href={task.pull_request.url}>
+                                <Badge tone="success">PR aberta</Badge>
+                            </External>
+                            <Link
+                                href={task.pull_request.comments_url}
+                                className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+                            >
+                                Comentários
+                            </Link>
+                        </>
+                    )}
                     {note && <span className="text-xs text-zinc-500 dark:text-zinc-400">({note})</span>}
                     {toggle}
                 </div>
@@ -301,7 +315,52 @@ function Row({
                     </span>
                 )}
             </td>
+            <td className="px-5 py-2">
+                <Runs runs={task.runs} />
+            </td>
             <td className="px-5 py-2 text-zinc-600 tabular-nums dark:text-zinc-400">{formatTime(task.updated_at)}</td>
         </tr>
+    );
+}
+
+const runTones: Record<TaskRun['status'], Tone> = {
+    pending: 'neutral',
+    in_progress: 'info',
+    ready_for_review: 'success',
+    blocked: 'warning',
+    failed: 'danger',
+    waiting: 'neutral',
+    planning_blocked: 'warning',
+};
+
+const runLabels: Record<TaskRun['status'], string> = {
+    ...ticketStatusLabel,
+    waiting: 'Aguardando dependências',
+    planning_blocked: 'Bloqueada no planejamento',
+};
+
+const SHOWN_RUNS = 3;
+
+function Runs({ runs }: { runs: TaskRun[] }) {
+    if (runs.length === 0) {
+        return <span className="text-xs text-zinc-500 dark:text-zinc-400">nenhuma</span>;
+    }
+    return (
+        <div className="flex flex-col gap-1">
+            {runs.slice(0, SHOWN_RUNS).map((run) => (
+                <Link
+                    key={run.run_id}
+                    href={run.href}
+                    title={`${run.run_id} · ${formatTime(run.started_at)}`}
+                    className="inline-flex items-center gap-1.5 text-xs whitespace-nowrap hover:underline"
+                >
+                    <Badge tone={runTones[run.status] ?? 'neutral'}>{runLabels[run.status] ?? run.status}</Badge>
+                    <span className="text-zinc-500 tabular-nums dark:text-zinc-400">{run.run_id}</span>
+                </Link>
+            ))}
+            {runs.length > SHOWN_RUNS && (
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">+{runs.length - SHOWN_RUNS} anteriores</span>
+            )}
+        </div>
     );
 }

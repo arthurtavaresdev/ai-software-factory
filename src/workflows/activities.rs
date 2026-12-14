@@ -6,11 +6,13 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
 use tracing::Instrument;
 
-use crate::services::ports::{AgentRunner, ChangePublisher, QualityGates, ReportWriter, WorkTracker, Workspaces};
+use crate::services::ports::{
+    AgentRunner, ChangePublisher, PullRequestReviews, QualityGates, ReportWriter, WorkTracker, Workspaces,
+};
 use crate::services::telemetry::{self, Traced};
 use crate::support::factory::{
-    AgentOutcome, AgentRequest, GateReport, GateRequest, PublishRequest, PublishedChange, RunReport, TrackerUpdate,
-    WorkItem, Workspace, WorkspaceRequest,
+    AgentOutcome, AgentRequest, GateReport, GateRequest, PublishRequest, PublishedChange, PushRequest, ReplyRequest,
+    RunReport, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
 };
 
 pub const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -22,6 +24,7 @@ pub struct FactoryActivities {
     pub gates: Arc<dyn QualityGates>,
     pub publisher: Arc<dyn ChangePublisher>,
     pub reports: Arc<dyn ReportWriter>,
+    pub reviews: Arc<dyn PullRequestReviews>,
     pub context: Option<Context>,
 }
 
@@ -89,6 +92,40 @@ impl FactoryActivities {
     ) -> Result<PublishedChange, ActivityError> {
         self.within(&ctx, telemetry::publish_span(&request), self.publisher.publish(request))
             .await
+    }
+
+    #[activity(name = "review.sync")]
+    pub async fn sync_review(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: WorkspaceRequest,
+    ) -> Result<Workspace, ActivityError> {
+        self.within(&ctx, telemetry::review_sync_span(&request), self.reviews.sync(request))
+            .await
+    }
+
+    #[activity(name = "review.push")]
+    pub async fn push_review(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: PushRequest,
+    ) -> Result<Option<String>, ActivityError> {
+        self.within(&ctx, telemetry::review_push_span(&request), self.reviews.push(request))
+            .await
+    }
+
+    #[activity(name = "review.reply")]
+    pub async fn reply_review(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: ReplyRequest,
+    ) -> Result<(), ActivityError> {
+        self.within(
+            &ctx,
+            telemetry::review_reply_span(&request),
+            self.reviews.reply(request),
+        )
+        .await
     }
 
     #[activity(name = "report.write")]

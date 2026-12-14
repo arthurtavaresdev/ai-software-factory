@@ -57,6 +57,7 @@ export const runStatusLabel: Record<string, string> = {
     paused: 'Pausada',
     continued_as_new: 'Continuada',
     unknown: 'Desconhecido',
+    blocked: 'Bloqueada',
 };
 
 export const stepKindLabel: Record<StepKind, string> = {
@@ -65,6 +66,8 @@ export const stepKindLabel: Record<StepKind, string> = {
     review: 'Revisão',
     quality_gates: 'Quality gates',
     publish: 'Publicação',
+    address_comments: 'Comentários da revisão',
+    reply: 'Respostas às threads',
 };
 
 export const stepStatusLabel: Record<StepStatus, string> = {
@@ -85,6 +88,11 @@ const stageLabels: Record<string, string> = {
     review: 'revisando',
     quality_gates: 'rodando os quality gates',
     publishing: 'publicando a PR',
+    syncing_workspace: 'atualizando o worktree com a PR',
+    address_comments: 'tratando os comentários',
+    pushing: 'enviando o commit',
+    replying: 'respondendo as threads',
+    commenting_ticket: 'comentando no ticket',
     marking_ready_for_review: 'marcando pronto para revisão',
     marking_blocked: 'marcando bloqueio',
     stack_stopped: 'pilha interrompida',

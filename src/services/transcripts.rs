@@ -41,10 +41,13 @@ pub struct TranscriptFiles {
 
 impl TranscriptFiles {
     pub fn reserve(artifacts: &Path, request: &AgentRequest) -> std::io::Result<Self> {
-        let directory = PathBuf::from("runs")
+        let mut directory = PathBuf::from("runs")
             .join(segment(&request.run_id))
             .join("transcripts")
             .join(segment(&request.task_id));
+        if let Some(round) = &request.round {
+            directory = directory.join(format!("comments-{}", segment(round)));
+        }
         std::fs::create_dir_all(artifacts.join(&directory))?;
 
         let base = format!(

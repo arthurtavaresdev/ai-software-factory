@@ -106,6 +106,23 @@ fn ids_from_the_tracker_cannot_escape_the_transcripts_directory() {
     let _ = std::fs::remove_dir_all(&artifacts);
 }
 
+#[laravel::test]
+fn a_comments_round_keeps_its_transcripts_apart_from_the_ticket_steps() {
+    let artifacts = std::env::temp_dir().join(format!("factory-transcripts-round-{}", std::process::id()));
+    let mut request = request();
+    request.role = AgentRole::AddressComments;
+    request.step = 0;
+    request.round = Some("20261214-120000".to_owned());
+
+    let files = TranscriptFiles::reserve(&artifacts, &request).unwrap();
+
+    assert_eq!(
+        files.relative,
+        "runs/run-1/transcripts/feat-1/comments-20261214-120000/00-addresscomments-claude.jsonl"
+    );
+    let _ = std::fs::remove_dir_all(&artifacts);
+}
+
 fn request() -> AgentRequest {
     AgentRequest {
         run_id: "run-1".to_owned(),
@@ -141,5 +158,7 @@ fn request() -> AgentRequest {
         handoff: Vec::new(),
         diagnostics: None,
         step: 2,
+        threads: Vec::new(),
+        round: None,
     }
 }

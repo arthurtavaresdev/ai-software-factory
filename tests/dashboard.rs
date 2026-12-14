@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use app::services::dashboard::{transcript_path, usage_by_profile};
+use app::services::dashboard::{Dashboard, transcript_path, usage_by_profile};
 use app::support::factory::{
     AgentUsage, Cooldowns, PlanDecision, PlannedItem, ReviewFinding, RunReport, StepKind, StepStatus, TicketContext,
     TicketOutcome, TicketStatus, TicketStep, WorkItem,
@@ -66,6 +66,83 @@ fn app_for(directory: &Path) -> Application {
         .with_env("FACTORY_POLICY_PATH", "policies/default.json")
         .with_env("TEMPORAL_ADDRESS", "http://127.0.0.1:1")
         .create()
+}
+
+#[laravel::test(app = dashboard_app)]
+async fn each_task_links_to_the_runs_it_took_part_in(_app: Application) {
+    let dashboard = Dashboard::new(fixture("task-runs"), Default::default(), None);
+
+    let runs = dashboard.task_runs().await;
+
+    assert_eq!(runs["t1"].len(), 1);
+    assert_eq!(runs["t1"][0].run_id, RUN);
+    assert_eq!(runs["t1"][0].status, "ready_for_review");
+    assert_eq!(runs["t1"][0].href, "/runs/run-1/tickets/t1");
+    assert_eq!(runs["t2"][0].status, "planning_blocked");
+}
+
+fn comments_app() -> Application {
+    let directory = fixture("comments");
+    let tickets = directory.join("simulation.json");
+    write(
+        &tickets,
+        &serde_json::json!({
+            "tasks": [{"id": "t1", "custom_id": "T-1", "name": "Criar endpoint", "status": "pronto para revisão",
+                        "parent_id": null, "acceptance_criteria": ["Retorna 201"]}],
+            "review_threads": {"t1": [
+                {"id": "TH-1", "path": "src/a.rs", "line": 3, "comments": [{"author": "ana", "body": "Renomeie"}]},
+                {"id": "TH-2", "comments": [{"author": "bia", "body": "Falta teste"}]}
+            ]}
+        })
+        .to_string(),
+    );
+    app::testing::configure()
+        .with_env("FACTORY_ARTIFACTS_PATH", directory.display().to_string())
+        .with_env("FACTORY_POLICY_PATH", "policies/default.json")
+        .with_env("FACTORY_SIMULATION_FIXTURE", tickets.display().to_string())
+        .with_env("FACTORY_TRACKER", "simulation")
+        .with_env("FACTORY_PULL_REQUESTS", "false")
+        .with_env("FACTORY_REPOSITORY_PATH", "")
+        .with_env("TEMPORAL_ADDRESS", "http://127.0.0.1:1")
+        .create()
+}
+
+#[laravel::test(app = comments_app)]
+async fn the_comments_page_offers_the_open_threads_of_the_pull_request(app: Application) {
+    let page = app.get("/runs/run-1/tickets/t1/comments").await.assert_inertia();
+    page.component("Dashboard/Comments")
+        .equals("pr_url", "https://github.com/acme/app/pull/7")
+        .equals("display_id", "T-1")
+        .equals("live", false)
+        .equals("round", serde_json::Value::Null);
+
+    page.load_deferred_props()
+        .await
+        .has_count("listing.threads", 2)
+        .equals("listing.threads.0.id", "TH-1")
+        .equals("listing.threads.1.comments.0.author", "bia")
+        .equals("listing.error", serde_json::Value::Null);
+}
+
+#[laravel::test(app = comments_app)]
+async fn a_ticket_without_a_pull_request_has_no_comments_page(app: Application) {
+    app.get("/runs/run-1/tickets/t2/comments").await.assert_not_found();
+}
+
+#[laravel::test(app = comments_app)]
+async fn starting_a_round_needs_at_least_one_open_thread(app: Application) {
+    app.post("/runs/run-1/tickets/t1/comments")
+        .json(serde_json::json!({"threads": [], "all": false}))
+        .await
+        .assert_invalid(&["threads"]);
+
+    app.post("/runs/run-1/tickets/t1/comments")
+        .json(serde_json::json!({"threads": ["TH-9"], "all": false}))
+        .await
+        .assert_invalid_messages(&[(
+            "threads",
+            "Não foi possível iniciar a rodada: A thread TH-9 não está aberta na pull request",
+        )]);
 }
 
 fn dashboard_app() -> Application {
@@ -319,6 +396,7 @@ fn outcome() -> TicketOutcome {
         ],
         started_at: 1_700_000_000,
         finished_at: 1_700_003_000,
+        ticket: None,
     }
 }
 

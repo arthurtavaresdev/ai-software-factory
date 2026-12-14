@@ -1,5 +1,5 @@
 export type TicketStatus = 'pending' | 'in_progress' | 'ready_for_review' | 'blocked' | 'failed';
-export type StepKind = 'implement' | 'fix' | 'review' | 'quality_gates' | 'publish';
+export type StepKind = 'implement' | 'fix' | 'review' | 'quality_gates' | 'publish' | 'address_comments' | 'reply';
 export type StepStatus = 'running' | 'completed' | 'rate_limited' | 'failed';
 
 export interface Counts {
@@ -138,10 +138,60 @@ export interface OpenTask {
     updated_at: number | null;
     ready: boolean;
     done: boolean;
+    pull_request: { url: string; comments_url: string } | null;
+    runs: TaskRun[];
     subtasks: OpenTask[];
 }
 
 export interface TaskListing {
     tasks: OpenTask[];
     error: string | null;
+}
+
+export interface ThreadComment {
+    author: string;
+    body: string;
+    url: string;
+}
+
+export interface ReviewThread {
+    id: string;
+    path: string | null;
+    line: number | null;
+    outdated: boolean;
+    comments: ThreadComment[];
+}
+
+export interface ThreadListing {
+    threads: ReviewThread[];
+    error: string | null;
+}
+
+export interface ThreadReply {
+    thread_id: string;
+    action: 'fixed' | 'declined';
+    reply: string;
+}
+
+export interface CommentsRound {
+    status: string;
+    live: boolean;
+    stage: string | null;
+    agent: string | null;
+    round: string | null;
+    summary: string | null;
+    commit: string | null;
+    test_summary: string | null;
+    replies: ThreadReply[];
+    steps: TicketStep[];
+    started_at: number | null;
+    finished_at: number | null;
+    temporal_url: string | null;
+}
+
+export interface TaskRun {
+    run_id: string;
+    status: TicketStatus | 'waiting' | 'planning_blocked';
+    started_at: number | null;
+    href: string;
 }

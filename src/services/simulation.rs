@@ -9,11 +9,14 @@ use serde_json::json;
 use std::io::Write as _;
 use tokio::io::AsyncWriteExt;
 
-use crate::services::ports::{AgentRunner, ChangePublisher, PortResult, QualityGates, WorkTracker, Workspaces};
+use crate::services::ports::{
+    AgentRunner, ChangePublisher, PortResult, PullRequestReviews, QualityGates, ReviewThreads, WorkTracker, Workspaces,
+};
 use crate::services::transcripts::TranscriptFiles;
 use crate::support::factory::{
     AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, AgentUsage, DependencyRef, GateCheck, GateReport,
-    GateRequest, PublishRequest, PublishedChange, ReviewFinding, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
+    GateRequest, PublishRequest, PublishedChange, PushRequest, ReplyAction, ReplyRequest, ReviewFinding, ReviewThread,
+    ThreadReply, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -38,6 +41,8 @@ pub struct Scenario {
     pub quality_gate_failures: u32,
     pub review_rounds: u32,
     pub implementation_fails: bool,
+    /// Review threads the simulated agent disagrees with and answers without changing code.
+    pub declined_threads: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +50,9 @@ pub struct Fixture {
     pub tasks: Vec<SimulatedTask>,
     #[serde(default)]
     pub scenarios: HashMap<String, Scenario>,
+    /// Open review threads of the simulated pull request of each task.
+    #[serde(default)]
+    pub review_threads: HashMap<String, Vec<ReviewThread>>,
 }
 
 pub struct Simulation {
@@ -297,12 +305,90 @@ impl Simulation {
             ));
         }
 
-        Ok(outcome(
+        let mut result = outcome(
             AgentOutcomeStatus::Completed,
             format!("{:?} concluída pelo perfil {}", request.role, request.profile.name),
             None,
             Vec::new(),
-        ))
+        );
+        if request.role == AgentRole::AddressComments {
+            result.replies = request
+                .threads
+                .iter()
+                .map(|thread| {
+                    if scenario.declined_threads.contains(&thread.id) {
+                        ThreadReply {
+                            thread_id: thread.id.clone(),
+                            action: ReplyAction::Declined,
+                            reply: "Mantive como está: o comportamento atual é o pedido pelo ticket.".to_owned(),
+                        }
+                    } else {
+                        ThreadReply {
+                            thread_id: thread.id.clone(),
+                            action: ReplyAction::Fixed,
+                            reply: "Ajustado conforme o comentário.".to_owned(),
+                        }
+                    }
+                })
+                .collect();
+        }
+        Ok(result)
+    }
+
+    fn replies_path(&self) -> PathBuf {
+        self.artifacts.join("simulation").join("review-replies.jsonl")
+    }
+}
+
+#[async_trait]
+impl ReviewThreads for Simulation {
+    async fn threads(&self, _pr_url: &str, task_id: &str) -> PortResult<Vec<ReviewThread>> {
+        let resolved: HashSet<String> = tokio::fs::read_to_string(self.replies_path())
+            .await
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ReplyRequest>(line).ok())
+            .filter(|reply| reply.resolve && reply.task_id == task_id)
+            .map(|reply| reply.thread_id)
+            .collect();
+        Ok(self
+            .fixture
+            .review_threads
+            .get(task_id)
+            .into_iter()
+            .flatten()
+            .filter(|thread| !resolved.contains(&thread.id))
+            .cloned()
+            .collect())
+    }
+}
+
+#[async_trait]
+impl PullRequestReviews for Simulation {
+    async fn sync(&self, request: WorkspaceRequest) -> PortResult<Workspace> {
+        self.prepare(request).await
+    }
+
+    async fn push(&self, request: PushRequest) -> PortResult<Option<String>> {
+        tokio::time::sleep(self.step_delay).await;
+        Ok(Some(format!("simulated-{}", request.round)))
+    }
+
+    async fn reply(&self, request: ReplyRequest) -> PortResult<()> {
+        tracing::info!(thread_id = %request.thread_id, resolve = request.resolve, "thread simulada respondida");
+        let path = self.replies_path();
+        if let Some(directory) = path.parent() {
+            tokio::fs::create_dir_all(directory).await?;
+        }
+        let line = serde_json::to_string(&request)? + "\n";
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        file.write_all(line.as_bytes()).await?;
+        file.flush().await?;
+        Ok(())
     }
 }
 

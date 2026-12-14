@@ -54,6 +54,14 @@ export default function Ticket(props: Props) {
                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
                     {props.url && <External href={props.url}>Tarefa no tracker</External>}
                     {props.change_url && <External href={props.change_url}>Pull request</External>}
+                    {props.change_url && props.status === 'ready_for_review' && (
+                        <Link
+                            href={`/runs/${run_id}/tickets/${task_id}/comments`}
+                            className="font-medium text-sky-700 hover:underline dark:text-sky-400"
+                        >
+                            Resolver comentários da revisão
+                        </Link>
+                    )}
                     {props.temporal_url && <External href={props.temporal_url}>Workflow no Temporal</External>}
                     {props.branch && (
                         <span className="text-zinc-500 dark:text-zinc-400">

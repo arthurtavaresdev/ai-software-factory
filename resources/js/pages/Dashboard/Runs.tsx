@@ -208,6 +208,12 @@ export default function Runs({ temporal_available, runs, active, usage, pull_req
                                         <External href={pr.url}>
                                             {pr.display_id} {pr.name}
                                         </External>
+                                        <Link
+                                            href={`/runs/${pr.run_id}/tickets/${pr.task_id}/comments`}
+                                            className="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+                                        >
+                                            Comentários
+                                        </Link>
                                     </div>
                                     <span className="text-xs text-zinc-500 dark:text-zinc-400">
                                         {pr.branch ?? '—'}

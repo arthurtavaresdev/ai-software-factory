@@ -10,6 +10,7 @@ use serde::Deserialize;
 pub const MIN_CACHE_TTL_SECS: u64 = 86_400;
 pub const RECOMMENDED_CACHE_TTL_SECS: u64 = 31_536_000;
 
+#[derive(Clone)]
 pub struct SigningKey {
     home: PathBuf,
     fingerprint: String,

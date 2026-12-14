@@ -178,6 +178,7 @@ impl NightRun {
 
     async fn run_ticket(&mut self, ticket: TicketContext, base_branch: Option<String>) -> TicketOutcome {
         let item = ticket.item.clone();
+        let context = ticket.clone();
         self.mark(&item.task_id, TicketStatus::InProgress, "running");
 
         let child = TicketRequest {
@@ -217,6 +218,7 @@ impl NightRun {
             findings: Vec::new(),
             started_at: 0,
             finished_at: epoch_secs(self.ctx.workflow_time()),
+            ticket: Some(context),
         });
 
         self.cooldowns = outcome.cooldowns.clone();

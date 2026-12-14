@@ -18,6 +18,7 @@ const runTones: Record<string, Tone> = {
     canceled: 'warning',
     terminated: 'warning',
     timed_out: 'danger',
+    blocked: 'warning',
 };
 
 const stepTones: Record<StepStatus, Tone> = {

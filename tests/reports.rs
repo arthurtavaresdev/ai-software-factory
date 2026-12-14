@@ -222,6 +222,7 @@ fn outcome(id: &str, status: TicketStatus, summary: &str) -> TicketOutcome {
         findings: Vec::new(),
         started_at: 0,
         finished_at: 0,
+        ticket: None,
     }
 }
 

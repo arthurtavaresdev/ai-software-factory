@@ -15,11 +15,12 @@ use crate::config::factory::Temporal;
 use crate::services::temporal;
 use crate::services::transcripts::{self, TranscriptEntry};
 use crate::support::factory::{
-    AgentUsage, Cooldowns, PlannedItem, ReviewFinding, RunPolicy, RunProgress, RunReport, StepKind, StepStatus,
-    TicketOutcome, TicketProgress, TicketStatus, TicketStep,
+    AgentUsage, CommentsOutcome, Cooldowns, PlannedItem, ReviewFinding, RunPolicy, RunProgress, RunReport, StepKind,
+    StepStatus, ThreadReply, TicketOutcome, TicketProgress, TicketStatus, TicketStep,
 };
+use crate::workflows::comments::comments_workflow_id;
 use crate::workflows::night_run::ticket_workflow_id;
-use crate::workflows::{NightRunWorkflow, TicketWorkflow};
+use crate::workflows::{CommentsWorkflow, NightRunWorkflow, TicketWorkflow};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RUNS: usize = 30;
@@ -50,6 +51,16 @@ pub struct RunSummary {
     pub finished_at: Option<u64>,
     pub counts: Counts,
     pub temporal_url: Option<String>,
+}
+
+/// A run a task took part in, as the tasks page links to it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskRun {
+    pub run_id: String,
+    /// The ticket's status in the run, or `waiting` and `planning_blocked` for one that never ran.
+    pub status: String,
+    pub started_at: Option<u64>,
+    pub href: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +136,8 @@ pub struct TicketView {
 pub struct TranscriptView {
     pub run_id: String,
     pub task_id: String,
+    /// Whether the step belongs to the latest comments round of the ticket rather than to the ticket.
+    pub comments: bool,
     pub display_id: String,
     pub name: String,
     pub step: TicketStep,
@@ -174,6 +187,24 @@ pub struct PullRequestCard {
     pub branch: Option<String>,
     pub base_branch: Option<String>,
     pub finished_at: Option<u64>,
+}
+
+/// The latest round of answers to review comments on a ticket's pull request.
+#[derive(Debug, Clone, Serialize)]
+pub struct CommentsRound {
+    pub status: String,
+    pub live: bool,
+    pub stage: Option<String>,
+    pub agent: Option<String>,
+    pub round: Option<String>,
+    pub summary: Option<String>,
+    pub commit: Option<String>,
+    pub test_summary: Option<String>,
+    pub replies: Vec<ThreadReply>,
+    pub steps: Vec<TicketStep>,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub temporal_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -446,6 +477,31 @@ impl Dashboard {
     pub async fn transcript(&self, run_id: &str, task_id: &str, index: u32) -> Option<TranscriptView> {
         let ticket = self.ticket(run_id, task_id).await?;
         let step = ticket.steps.iter().find(|s| s.index == index)?.clone();
+        Some(
+            self.transcript_of(run_id, task_id, ticket.display_id, ticket.name, step, false)
+                .await,
+        )
+    }
+
+    pub async fn comments_transcript(&self, run_id: &str, task_id: &str, index: u32) -> Option<TranscriptView> {
+        let ticket = self.ticket(run_id, task_id).await?;
+        let round = self.comments_round(run_id, task_id).await?;
+        let step = round.steps.iter().find(|s| s.index == index)?.clone();
+        Some(
+            self.transcript_of(run_id, task_id, ticket.display_id, ticket.name, step, true)
+                .await,
+        )
+    }
+
+    async fn transcript_of(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        display_id: String,
+        name: String,
+        step: TicketStep,
+        comments: bool,
+    ) -> TranscriptView {
         let provider = step
             .profile
             .as_ref()
@@ -472,11 +528,12 @@ impl Dashboard {
             None => (false, false, Vec::new(), None, None),
         };
 
-        Some(TranscriptView {
+        TranscriptView {
             run_id: run_id.to_owned(),
             task_id: task_id.to_owned(),
-            display_id: ticket.display_id,
-            name: ticket.name,
+            comments,
+            display_id,
+            name,
             live: step.status == StepStatus::Running,
             step,
             provider,
@@ -485,7 +542,143 @@ impl Dashboard {
             entries,
             prompt,
             stderr,
-        })
+        }
+    }
+
+    /// The outcome of a ticket that already finished: from the run's report or, while the run still
+    /// goes on, from the result of the ticket's own workflow.
+    pub async fn ticket_outcome(&self, run_id: &str, task_id: &str) -> Option<TicketOutcome> {
+        if !is_safe_segment(run_id) || !is_safe_segment(task_id) {
+            return None;
+        }
+        if let Some(report) = self.report(run_id).await {
+            return report.outcomes.into_iter().find(|o| o.task_id == task_id);
+        }
+        let progress = self.ticket_progress(run_id, task_id).await.ok()?;
+        if matches!(
+            progress.status,
+            None | Some(TicketStatus::Pending | TicketStatus::InProgress)
+        ) {
+            return None;
+        }
+        let client = self.client.as_ref()?;
+        tokio::time::timeout(
+            RESULT_TIMEOUT,
+            client
+                .get_workflow_handle::<TicketWorkflow>(ticket_workflow_id(run_id, task_id))
+                .get_result(WorkflowGetResultOptions::default()),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
+    /// The latest comments round of the ticket, live from its query or finished from its result.
+    pub async fn comments_round(&self, run_id: &str, task_id: &str) -> Option<CommentsRound> {
+        if !is_safe_segment(run_id) || !is_safe_segment(task_id) {
+            return None;
+        }
+        let client = self.client.as_ref()?;
+        let workflow_id = comments_workflow_id(run_id, task_id);
+        let mut stream = client.list_workflows(
+            format!("WorkflowType = 'CommentsWorkflow' AND WorkflowId = '{workflow_id}'"),
+            WorkflowListOptions::builder().limit(1).build(),
+        );
+        let execution = stream.next().await?.ok()?;
+        let status = execution.status();
+        let mut round = CommentsRound {
+            status: status_name(status).to_owned(),
+            live: status == WorkflowExecutionStatus::Running,
+            stage: None,
+            agent: None,
+            round: None,
+            summary: None,
+            commit: None,
+            test_summary: None,
+            replies: Vec::new(),
+            steps: Vec::new(),
+            started_at: execution.start_time().map(epoch),
+            finished_at: execution.close_time().map(epoch),
+            temporal_url: self.workflow_url(&workflow_id),
+        };
+
+        match status {
+            WorkflowExecutionStatus::Running => {
+                if let Ok(progress) = client
+                    .get_workflow_handle::<CommentsWorkflow>(workflow_id)
+                    .query(CommentsWorkflow::progress, (), WorkflowQueryOptions::default())
+                    .await
+                {
+                    round.stage = Some(progress.stage);
+                    round.agent = progress.agent;
+                    round.steps = progress.steps;
+                }
+            }
+            WorkflowExecutionStatus::Completed => {
+                let outcome: Option<CommentsOutcome> = tokio::time::timeout(
+                    RESULT_TIMEOUT,
+                    client
+                        .get_workflow_handle::<CommentsWorkflow>(workflow_id)
+                        .get_result(WorkflowGetResultOptions::default()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                if let Some(outcome) = outcome {
+                    round.status = match outcome.status {
+                        TicketStatus::ReadyForReview => "completed",
+                        TicketStatus::Blocked => "blocked",
+                        _ => "failed",
+                    }
+                    .to_owned();
+                    round.round = Some(outcome.round);
+                    round.summary = Some(outcome.summary);
+                    round.commit = outcome.commit;
+                    round.test_summary = outcome.test_summary;
+                    round.replies = outcome.replies;
+                    round.steps = outcome.steps;
+                }
+            }
+            _ => {}
+        }
+        Some(round)
+    }
+
+    /// The runs each task took part in, by task id, newest first.
+    pub async fn task_runs(&self) -> BTreeMap<String, Vec<TaskRun>> {
+        let mut by_task: BTreeMap<String, Vec<TaskRun>> = BTreeMap::new();
+        let mut add = |run: &RunSummary, task_id: &str, status: String| {
+            by_task.entry(task_id.to_owned()).or_default().push(TaskRun {
+                run_id: run.run_id.clone(),
+                status,
+                started_at: run.started_at,
+                href: format!("/runs/{}/tickets/{task_id}", run.run_id),
+            });
+        };
+
+        for run in self.runs().await {
+            if let Some(report) = self.report(&run.run_id).await {
+                for outcome in &report.outcomes {
+                    add(&run, &outcome.task_id, ticket_status_name(Some(outcome.status)));
+                }
+                for planned in &report.waiting {
+                    add(&run, &planned.ticket.item.task_id, "waiting".to_owned());
+                }
+                for planned in &report.blocked {
+                    add(&run, &planned.ticket.item.task_id, "planning_blocked".to_owned());
+                }
+            } else if run.status == "running"
+                && let Ok(progress) = self.run_progress(&run.run_id).await
+            {
+                for ticket in &progress.tickets {
+                    add(&run, &ticket.task_id, ticket_status_name(ticket.status));
+                }
+            }
+        }
+        for runs in by_task.values_mut() {
+            runs.sort_by_key(|r| std::cmp::Reverse(r.started_at));
+        }
+        by_task
     }
 
     /// The runs Temporal knows about, merged with the reports on disk, newest first.
@@ -952,6 +1145,13 @@ fn latest_gates(steps: &[TicketStep]) -> Option<String> {
         .rev()
         .find(|s| s.kind == StepKind::QualityGates && s.status != StepStatus::Running)
         .map(|s| s.summary.clone())
+}
+
+fn ticket_status_name(status: Option<TicketStatus>) -> String {
+    serde_json::to_value(status.unwrap_or(TicketStatus::Pending))
+        .ok()
+        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        .unwrap_or_default()
 }
 
 fn status_name(status: WorkflowExecutionStatus) -> &'static str {

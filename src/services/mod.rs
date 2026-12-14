@@ -1,11 +1,13 @@
 pub mod agents;
 pub mod clickup;
+pub mod comments;
 pub mod dashboard;
 pub mod gates;
 pub mod ports;
 pub mod pull_requests;
 pub mod reports;
 pub mod repositories;
+pub mod reviews;
 pub mod runs;
 pub mod sandbox;
 pub mod signing;

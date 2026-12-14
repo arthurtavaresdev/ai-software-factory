@@ -56,7 +56,43 @@
     ],
     "scenarios": {
         "sim-db": { "rate_limited_profiles": ["claude-work"], "quality_gate_failures": 1 },
-        "sim-list": { "review_rounds": 1 },
+        "sim-list": { "review_rounds": 1, "declined_threads": ["sim-thread-list-2"] },
         "sim-audit": { "quality_gate_failures": 5 }
+    },
+    "review_threads": {
+        "sim-db": [
+            {
+                "id": "sim-thread-db-1",
+                "path": "src/Agreements.Infrastructure/Data/Configurations/AgreementConfiguration.cs",
+                "line": 18,
+                "comments": [{ "author": "revisora", "body": "Falta índice composto de tenant_id com document." }]
+            }
+        ],
+        "sim-list": [
+            {
+                "id": "sim-thread-list-1",
+                "path": "src/Agreements.Application/Queries/ListAgreements/ListAgreementsQueryHandler.cs",
+                "line": 27,
+                "comments": [
+                    { "author": "revisora", "body": "Ordene por created_at desc para a paginação ficar estável." },
+                    { "author": "revisor", "body": "+1" }
+                ]
+            },
+            {
+                "id": "sim-thread-list-2",
+                "path": "src/Agreements.Api/Endpoints/AgreementEndpoints.cs",
+                "line": 40,
+                "comments": [
+                    { "author": "revisor", "body": "Não seria melhor devolver 204 quando a lista estiver vazia?" }
+                ]
+            },
+            {
+                "id": "sim-thread-list-3",
+                "path": null,
+                "line": null,
+                "outdated": true,
+                "comments": [{ "author": "revisora", "body": "Renomeie o DTO para AgreementSummaryDTO." }]
+            }
+        ]
     }
 }

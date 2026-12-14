@@ -169,6 +169,8 @@ fn step_line(step: &TicketStep) -> String {
         StepKind::Review => "revisão",
         StepKind::QualityGates => "quality gates",
         StepKind::Publish => "publicação",
+        StepKind::AddressComments => "comentários da revisão",
+        StepKind::Reply => "respostas às threads",
     };
     let status = match step.status {
         StepStatus::Running => "em andamento",

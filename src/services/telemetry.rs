@@ -21,7 +21,8 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use crate::services::ports::{PortResult, ReportWriter};
 use crate::support::factory::{
     AgentOutcome, AgentOutcomeStatus, AgentRequest, AgentRole, AgentUsage, GateReport, GateRequest, PublishRequest,
-    PublishedChange, RunReport, TicketOutcome, TicketStatus, TrackerUpdate, WorkItem, Workspace, WorkspaceRequest,
+    PublishedChange, PushRequest, ReplyRequest, RunReport, TicketOutcome, TicketStatus, TrackerUpdate, WorkItem,
+    Workspace, WorkspaceRequest,
 };
 
 const SCOPE: &str = "ai-software-factory";
@@ -270,6 +271,30 @@ pub fn publish_span(request: &PublishRequest) -> Span {
     span
 }
 
+pub fn review_sync_span(request: &WorkspaceRequest) -> Span {
+    let span = stage(
+        "factory.review.sync",
+        Some(&request.run_id),
+        Some(&request.ticket.item.task_id),
+    );
+    span.record("factory.display_id", request.ticket.item.display_id());
+    span
+}
+
+pub fn review_push_span(request: &PushRequest) -> Span {
+    let span = stage(
+        "factory.review.push",
+        Some(&request.run_id),
+        Some(&request.ticket.item.task_id),
+    );
+    span.record("factory.display_id", request.ticket.item.display_id());
+    span
+}
+
+pub fn review_reply_span(request: &ReplyRequest) -> Span {
+    stage("factory.review.reply", Some(&request.run_id), Some(&request.task_id))
+}
+
 pub fn report_span(report: &RunReport) -> Span {
     stage("factory.report.write", Some(&report.run_id), None)
 }
@@ -291,6 +316,12 @@ impl Traced for String {}
 impl Traced for Vec<WorkItem> {}
 impl Traced for Workspace {}
 impl Traced for PublishedChange {}
+
+impl Traced for Option<String> {
+    fn record(&self, span: &Span) {
+        span.record("factory.outcome", if self.is_some() { "pushed" } else { "unchanged" });
+    }
+}
 
 impl Traced for AgentOutcome {
     fn record(&self, span: &Span) {
@@ -335,6 +366,7 @@ fn role(role: AgentRole) -> &'static str {
         AgentRole::Implement => "implement",
         AgentRole::Fix => "fix",
         AgentRole::Review => "review",
+        AgentRole::AddressComments => "address_comments",
     }
 }
 
