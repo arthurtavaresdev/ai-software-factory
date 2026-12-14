@@ -65,7 +65,11 @@ export default function Runs({ temporal_available, runs, active, usage, pull_req
             <Card title="Rodadas">
                 {runs.length === 0 ? (
                     <Empty>
-                        Nenhuma rodada ainda. Inicie uma com <code>laravel factory:run --task &lt;link&gt;</code>.
+                        Nenhuma rodada ainda. Escolha tarefas em{' '}
+                        <Link href="/tasks" className="underline">
+                            Minhas tarefas
+                        </Link>{' '}
+                        ou use <code>laravel factory:run --task &lt;link&gt;</code>.
                     </Empty>
                 ) : (
                     <div className="-mx-5 overflow-x-auto">

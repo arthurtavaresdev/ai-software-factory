@@ -184,7 +184,8 @@ Os testes ficam em `tests/signing.rs` e `tests/pull_requests.rs`. Eles criam uma
 | `src/workflows/planning.rs` | Regras puras de prontidão, dependências e pilha |
 | `src/workflows/activities.rs` | Activities e `within` |
 | `src/services/ports.rs` | Portas: `WorkTracker`, `Workspaces`, `AgentRunner`, `QualityGates`, `ChangePublisher`, `ReportWriter` |
-| `src/services/repositories.rs` | Leitura de `FACTORY_REPOSITORY_PATH`: lista separada por `;`, nome pela pasta, base opcional com `@` |
+| `src/services/repositories.rs` | Leitura de `FACTORY_REPOSITORY_PATH`: lista separada por `;`, nome pela pasta, base opcional com `@`, pasta sem git expandida nos checkouts dentro dela |
+| `src/services/runs.rs` | Início de rodada, usado pelo `factory:run` e pelo painel |
 | `src/services/simulation.rs` | Implementação simulada de todas as portas, usada por padrão e nos testes |
 | `src/services/{clickup,worktrees,agents,gates,pull_requests,reports}.rs` | Implementações reais das portas |
 | `src/services/sandbox.rs` | Montagem do `bwrap` para agentes e gates |

@@ -123,3 +123,25 @@ export interface TranscriptEntry {
     title: string;
     body: string;
 }
+
+export interface OpenTask {
+    id: string;
+    display_id: string;
+    name: string;
+    status: string;
+    status_color: string | null;
+    squad: string | null;
+    list: string | null;
+    url: string;
+    repository: string | null;
+    parent_id: string | null;
+    updated_at: number | null;
+    ready: boolean;
+    done: boolean;
+    subtasks: OpenTask[];
+}
+
+export interface TaskListing {
+    tasks: OpenTask[];
+    error: string | null;
+}

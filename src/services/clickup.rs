@@ -5,12 +5,12 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use laravel::http::client::{self, Backoff, PendingRequest};
 use laravel::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use crate::services::ports::{PortResult, WorkTracker};
-use crate::support::factory::{DependencyRef, TrackerUpdate, WorkItem};
+use crate::support::factory::{DependencyRef, REPOSITORY_TAG_PREFIX, TrackerUpdate, WorkItem};
 
 const CRITERIA_TITLES: [&str; 6] = [
     "critérios de aceite",
@@ -127,6 +127,164 @@ impl ClickUp {
     }
 }
 
+/// An open task assigned to the authenticated user, for the panel to pick from.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenTask {
+    pub id: String,
+    pub display_id: String,
+    pub name: String,
+    pub status: String,
+    pub status_color: Option<String>,
+    pub squad: Option<String>,
+    pub list: Option<String>,
+    pub url: String,
+    pub repository: Option<String>,
+    pub parent_id: Option<String>,
+    pub updated_at: Option<u64>,
+    #[serde(skip)]
+    pub subtasks: Vec<OpenTask>,
+}
+
+/// A sprint list: one list per sprint inside a squad's folder, with the sprint's dates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SprintList {
+    pub id: String,
+    pub name: String,
+    pub squad: String,
+    pub starts_at_ms: Option<u64>,
+    pub ends_at_ms: Option<u64>,
+}
+
+/// The sprint of a folder that contains `now_ms`. With two overlapping, the one that started last.
+pub fn current_sprint(lists: &[SprintList], now_ms: u64) -> Option<&SprintList> {
+    lists
+        .iter()
+        .filter(
+            |l| matches!((l.starts_at_ms, l.ends_at_ms), (Some(start), Some(end)) if start <= now_ms && now_ms <= end),
+        )
+        .max_by_key(|l| l.starts_at_ms)
+}
+
+/// Puts each task under its parent when both are listed, so a subtask shows once, inside its parent,
+/// and sorts the rest by the most recently updated.
+pub fn nest(tasks: Vec<OpenTask>) -> Vec<OpenTask> {
+    let listed: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let mut top: Vec<OpenTask> = tasks
+        .into_iter()
+        .filter(|t| !t.parent_id.as_ref().is_some_and(|p| listed.contains(p)))
+        .collect();
+    top.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    top
+}
+
+const MAX_OPEN_TASK_PAGES: u32 = 10;
+
+impl ClickUp {
+    /// The open tasks assigned to the token's user in the current sprint of each squad folder, most
+    /// recently updated first.
+    pub async fn sprint_tasks(&self, folder_ids: &[String], now_ms: u64) -> PortResult<Vec<OpenTask>> {
+        let user: ApiUserResponse = self.api.get("/user").await?.json()?;
+        let user_id = user.user.id.to_string();
+
+        let mut tasks: Vec<OpenTask> = Vec::new();
+        for folder_id in folder_ids {
+            let lists = self.sprint_lists(folder_id).await?;
+            let Some(sprint) = current_sprint(&lists, now_ms) else {
+                tracing::warn!(folder_id, "nenhuma sprint vigente na pasta do ClickUp");
+                continue;
+            };
+            for task in self.list_tasks(sprint, &user_id).await? {
+                if !tasks.iter().any(|t| t.id == task.id) {
+                    tasks.push(task);
+                }
+            }
+        }
+
+        let with_subtasks =
+            futures::future::try_join_all(tasks.into_iter().map(|task| self.with_subtasks(task))).await?;
+        Ok(nest(with_subtasks))
+    }
+
+    async fn with_subtasks(&self, mut task: OpenTask) -> PortResult<OpenTask> {
+        let response: ApiTaskWithSubtasks = self
+            .api
+            .get("/task/{id}")
+            .url_parameters([("id", task.id.as_str())])
+            .query([("include_subtasks", true)])
+            .await?
+            .json()?;
+        task.subtasks = response
+            .subtasks
+            .into_iter()
+            .map(|s| {
+                let mut subtask = s.into_open_task();
+                subtask.squad = task.squad.clone();
+                subtask.list = task.list.clone();
+                if subtask.repository.is_none() {
+                    subtask.repository = task.repository.clone();
+                }
+                subtask
+            })
+            .collect();
+        Ok(task)
+    }
+
+    async fn sprint_lists(&self, folder_id: &str) -> PortResult<Vec<SprintList>> {
+        let response: ApiFolderLists = self
+            .api
+            .get("/folder/{folder}/list")
+            .url_parameters([("folder", folder_id)])
+            .query([("archived", false)])
+            .await?
+            .json()?;
+
+        Ok(response
+            .lists
+            .into_iter()
+            .map(|l| SprintList {
+                starts_at_ms: l.start_date.and_then(|d| d.parse().ok()),
+                ends_at_ms: l.due_date.and_then(|d| d.parse().ok()),
+                squad: l.folder.map(|f| f.name.trim().to_owned()).unwrap_or_default(),
+                id: l.id,
+                name: l.name,
+            })
+            .collect())
+    }
+
+    async fn list_tasks(&self, sprint: &SprintList, user_id: &str) -> PortResult<Vec<OpenTask>> {
+        let mut tasks = Vec::new();
+        for page in 0..MAX_OPEN_TASK_PAGES {
+            let page = page.to_string();
+            let response: ApiTeamTasks = self
+                .api
+                .get("/list/{list}/task")
+                .url_parameters([("list", sprint.id.as_str())])
+                .query([
+                    ("assignees[]", user_id),
+                    ("subtasks", "true"),
+                    ("include_closed", "false"),
+                    ("include_timl", "true"),
+                    ("order_by", "updated"),
+                    ("page", page.as_str()),
+                ])
+                .await?
+                .json()?;
+            let last = response.last_page.unwrap_or(true) || response.tasks.is_empty();
+            tasks.extend(response.tasks.into_iter().map(|t| {
+                let mut task = t.into_open_task();
+                task.squad = Some(sprint.squad.clone());
+                task.list = Some(sprint.name.clone());
+                task
+            }));
+            if last {
+                break;
+            }
+        }
+
+        Ok(tasks)
+    }
+}
+
 #[async_trait]
 impl WorkTracker for ClickUp {
     async fn load_backlog(&self, task_refs: Vec<String>) -> PortResult<Vec<WorkItem>> {
@@ -146,6 +304,24 @@ impl WorkTracker for ClickUp {
                 }));
                 loaded.push(task);
             }
+        }
+
+        let mut index = 0;
+        while index < loaded.len() {
+            if let Some(parent) = loaded[index].parent.clone().filter(|p| !seen.contains(p)) {
+                let task = self
+                    .task(
+                        &TaskRef {
+                            id: parent.clone(),
+                            team_id: None,
+                        },
+                        false,
+                    )
+                    .await?;
+                seen.insert(parent);
+                loaded.push(task);
+            }
+            index += 1;
         }
 
         let mut external: HashMap<String, ApiTask> = HashMap::new();
@@ -456,4 +632,100 @@ struct ApiDependency {
 struct ApiSpaceTags {
     #[serde(default)]
     tags: Vec<ApiTag>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiUserResponse {
+    user: ApiUser,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiUser {
+    id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiFolderLists {
+    #[serde(default)]
+    lists: Vec<ApiSprintList>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiSprintList {
+    id: String,
+    name: String,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    folder: Option<ApiNamed>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTeamTasks {
+    #[serde(default)]
+    tasks: Vec<ApiOpenTask>,
+    #[serde(default)]
+    last_page: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiOpenTask {
+    id: String,
+    custom_id: Option<String>,
+    name: String,
+    status: ApiOpenStatus,
+    url: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    tags: Vec<ApiTag>,
+    #[serde(default)]
+    date_updated: Option<String>,
+}
+
+impl ApiOpenTask {
+    fn into_open_task(self) -> OpenTask {
+        OpenTask {
+            display_id: self.custom_id.clone().unwrap_or_else(|| self.id.clone()),
+            repository: self.tags.iter().find_map(|t| {
+                t.name
+                    .to_lowercase()
+                    .strip_prefix(REPOSITORY_TAG_PREFIX)
+                    .map(str::to_owned)
+            }),
+            parent_id: self.parent,
+            updated_at: self
+                .date_updated
+                .and_then(|d| d.parse::<u64>().ok())
+                .map(|ms| ms / 1000),
+            squad: None,
+            list: None,
+            status: self.status.status,
+            status_color: self.status.color,
+            id: self.id,
+            name: self.name,
+            url: self.url,
+            subtasks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiTaskWithSubtasks {
+    #[serde(default)]
+    subtasks: Vec<ApiOpenTask>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiOpenStatus {
+    status: String,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiNamed {
+    name: String,
 }

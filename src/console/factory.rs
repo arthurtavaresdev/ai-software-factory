@@ -3,10 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::console::{Console, command};
-use laravel::prelude::Dates;
-use temporalio_client::{
-    WorkflowGetResultOptions, WorkflowIdReusePolicy, WorkflowStartOptions, errors::WorkflowStartError,
-};
+use temporalio_client::WorkflowGetResultOptions;
 use temporalio_sdk::{Runtime, Worker};
 
 use crate::config::factory::{ClickUp as ClickUpConfig, Factory, Signing, Temporal};
@@ -18,12 +15,13 @@ use crate::services::ports::{AgentRunner, ChangePublisher, QualityGates, WorkTra
 use crate::services::pull_requests::GitHubPublisher;
 use crate::services::reports::MarkdownReports;
 use crate::services::repositories;
+use crate::services::runs::{self, Started};
 use crate::services::signing::SigningKey;
 use crate::services::simulation::Simulation;
 use crate::services::telemetry::{self, TracedReports};
 use crate::services::temporal;
 use crate::services::worktrees::{self, GitWorktrees};
-use crate::support::factory::{RunPolicy, RunRequest, TicketStatus};
+use crate::support::factory::TicketStatus;
 use crate::workflows::{FactoryActivities, NightRunWorkflow};
 
 /// Run the Temporal worker that executes factory workflows and activities.
@@ -216,33 +214,9 @@ pub async fn run(
 ) -> laravel::Result<u8> {
     let config = laravel::config();
     let temporal_config = config.section::<Temporal>();
-    let factory = config.section::<Factory>();
 
-    let policy: RunPolicy = serde_json::from_str(&std::fs::read_to_string(&factory.policy_path)?)?;
-    let run_id = run_id.unwrap_or_else(|| format!("run-{}", laravel::now().format("%Y%m%d-%H%M%S")));
-    let repositories =
-        repositories::parse(factory.repository_path.as_deref(), &factory.base_branch).map_err(failure)?;
-    let request = RunRequest {
-        run_id: run_id.clone(),
-        task_refs: tasks,
-        policy,
-        stacked: stack,
-        repositories: repositories::names(&repositories),
-    };
-
-    let client = temporal::connect(temporal_config).await.map_err(failure)?;
-    let started = client
-        .start_workflow(
-            NightRunWorkflow::run,
-            request,
-            WorkflowStartOptions::new(temporal_config.task_queue.clone(), run_id.clone())
-                .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
-                .build(),
-        )
-        .await;
-
-    match started {
-        Ok(_) => {
+    match runs::start(tasks, stack, run_id).await.map_err(failure)? {
+        Started::New(run_id) => {
             console.success(format!(
                 "Rodada iniciada: {run_id}{}",
                 if stack { " (em pilha, sequencial)" } else { "" }
@@ -253,13 +227,12 @@ pub async fn run(
             ));
             Ok(0)
         }
-        Err(WorkflowStartError::AlreadyStarted { .. }) => {
+        Started::AlreadyExists(run_id) => {
             console.error(format!(
                 "A rodada {run_id} já existe. Use `laravel factory:status {run_id}`."
             ));
             Ok(1)
         }
-        Err(error) => Err(failure(error)),
     }
 }
 

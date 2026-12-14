@@ -52,6 +52,8 @@ pub struct ClickUp {
     pub token: Option<String>,
     #[env("CLICKUP_API_URL", default = "https://api.clickup.com/api/v2")]
     pub api_url: String,
+    #[env("CLICKUP_SPRINT_FOLDERS", default = "")]
+    pub sprint_folders: String,
 }
 
 #[derive(Clone, Section)]

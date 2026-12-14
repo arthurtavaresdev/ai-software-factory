@@ -162,9 +162,10 @@ O painel mostra as rodadas, o ticket e a etapa em andamento, qual agente está t
 | `FACTORY_CLICKUP_WRITES` | `false` |
 | `CLICKUP_TOKEN` | token pessoal (`pk_...`) |
 | `CLICKUP_API_URL` | `https://api.clickup.com/api/v2` |
+| `CLICKUP_SPRINT_FOLDERS` | vazio. IDs das pastas dos squads, separados por vírgula, para a tela "Minhas tarefas" |
 | `FACTORY_REPOSITORY_PATH` | vazio: workspaces simulados. Com um ou mais caminhos separados por `;`, um `git worktree` por ticket no repositório do ticket (veja "Vários repositórios") |
 | `FACTORY_BASE_BRANCH` | `main`. Um repositório da lista pode trocar a sua com `caminho@branch` |
-| `FACTORY_WORKTREES_PATH` | `storage/app/factory/worktrees` (precisa ficar fora do repositório) |
+| `FACTORY_WORKTREES_PATH` | `storage/app/factory/worktrees` (precisa ficar fora de todos os repositórios) |
 | `FACTORY_PULL_REQUESTS` | `false`. Com `true`, publica com commit assinado e abre a PR no GitHub |
 | `FACTORY_GH_PATH` | `gh` |
 | `FACTORY_AGENTS` | `simulation`. Com `cli`, roda Claude Code e Codex de verdade (exige `FACTORY_REPOSITORY_PATH`) |
@@ -278,6 +279,10 @@ O autor do commit é o `user.name` e o `user.email` do git do repositório-alvo.
 
 Depois de alterar os UIDs, exporte a chave de novo, apague a entrada antiga no GitHub e cadastre a nova. O GitHub reavalia os commits já enviados, então não é preciso reassinar nem fazer force-push.
 
+## Iniciar pelo painel
+
+A tela **Minhas tarefas** (`/tasks`) lista as tarefas abertas atribuídas ao dono do `CLICKUP_TOKEN` na sprint vigente de cada pasta de `CLICKUP_SPRINT_FOLDERS`. A sprint vigente é a lista da pasta cujas datas de início e fim contêm agora. Marque as tarefas, escolha "Em pilha" se quiser, e clique em **Iniciar trabalho**: o painel inicia a mesma rodada do `factory:run` e abre a página dela. O worker precisa estar rodando.
+
 ## Worktrees e pilha
 
 Com `FACTORY_REPOSITORY_PATH`, cada ticket ganha um worktree em `FACTORY_WORKTREES_PATH/<run-id>/<ticket>` na branch `auto/<id-do-ticket>`, e o checkout principal nunca é tocado. Os comandos git rodam sem hooks e sem herdar o ambiente do worker. Se a branch já existe num worktree, ele é reaproveitado, então uma rodada retomada ou repetida continua do ponto em que estava. Uma branch em uso no checkout principal é recusada.
@@ -299,6 +304,7 @@ FACTORY_REPOSITORY_PATH=/caminho/webapi-receivables-advance;/caminho/webapi-fina
 ```
 
 - O nome de cada repositório é o nome da pasta, em minúsculas (`webapi-financial-instruments`). Dois repositórios com o mesmo nome são recusados.
+- Uma pasta que não é repositório vale por todos os checkouts principais dentro dela, em ordem de nome. Worktrees ligados (com arquivo `.git`) e pastas sem git ficam de fora. Um repositório listado também por conta própria mantém a sua posição e a sua branch: `/caminho/webapi-receivables-advance;/caminho` deixa o `webapi-receivables-advance` como padrão e traz o resto. Com uma pasta inteira, aponte `FACTORY_WORKTREES_PATH` para uma pasta fora de todos os repositórios.
 - `@<branch>` troca a base daquele repositório. Sem ele, vale `FACTORY_BASE_BRANCH`.
 - O primeiro da lista é o padrão.
 - Um ticket escolhe o repositório pela etiqueta `repo:<nome>` no ClickUp. Sem etiqueta no ticket, vale a do pai mais próximo que tiver uma, então etiquetar o épico cobre as subtarefas. Sem etiqueta em nenhum nível, o ticket vai para o repositório padrão.

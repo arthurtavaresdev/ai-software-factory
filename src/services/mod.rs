@@ -6,6 +6,7 @@ pub mod ports;
 pub mod pull_requests;
 pub mod reports;
 pub mod repositories;
+pub mod runs;
 pub mod sandbox;
 pub mod signing;
 pub mod simulation;

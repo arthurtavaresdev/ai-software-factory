@@ -1,4 +1,4 @@
-import { Head, Link } from '@inertiajs/react';
+import { Head, Link, usePage } from '@inertiajs/react';
 import type { ReactNode } from 'react';
 
 export interface Crumb {
@@ -15,6 +15,8 @@ export function DashboardLayout({
     crumbs?: Crumb[];
     children: ReactNode;
 }) {
+    const { toast } = usePage().flash;
+
     return (
         <>
             <Head title={`${title} · Fábrica`} />
@@ -36,9 +38,23 @@ export function DashboardLayout({
                                 )}
                             </span>
                         ))}
+                        <Link
+                            href="/tasks"
+                            className="ml-auto rounded-md px-2 py-1 text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                        >
+                            Minhas tarefas
+                        </Link>
                     </div>
                 </header>
                 <main className="mx-auto flex max-w-7xl flex-col gap-6 px-6 py-6">
+                    {typeof toast === 'string' && (
+                        <div
+                            role="status"
+                            className="rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-900 ring-1 ring-emerald-200 dark:bg-emerald-950 dark:text-emerald-200 dark:ring-emerald-900"
+                        >
+                            {toast}
+                        </div>
+                    )}
                     {crumbs.length > 0 && <BackLink crumbs={crumbs} />}
                     {children}
                 </main>
